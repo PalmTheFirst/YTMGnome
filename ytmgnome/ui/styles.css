@@ -1,0 +1,370 @@
+/* YTMGnome — Unified Native GNOME 4 / Libadwaita + Frosted Glass & Dynamic Gradient Styling */
+
+window.main-window {
+    background-color: #101116;
+}
+
+/* Ensure unified ToolbarView & NavigationView stay transparent over the full-window ambient canvas */
+toolbarview.unified-toolbar,
+.unified-nav-view,
+.unified-nav-view > *,
+.unified-content-pane {
+    background-color: transparent;
+}
+
+/* Unified single top HeaderBar spanning the whole application */
+headerbar.unified-header {
+    background-color: rgba(16, 17, 22, 0.44);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+    box-shadow: none;
+    padding-top: 2px;
+    padding-bottom: 2px;
+}
+
+/* Seamless Left Mini-Player Sidebar (frosted glass surface over the same ambient canvas) */
+.left-sidebar-root {
+    background-color: rgba(255, 255, 255, 0.028);
+    border-right: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+/* Subtle paned handle so left & right feel like one unified app */
+paned > separator {
+    background-color: transparent;
+    min-width: 1px;
+    min-height: 1px;
+}
+
+.glass-panel {
+    background-color: rgba(255, 255, 255, 0.055);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 16px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
+}
+
+.glass-card-subtle {
+    background-color: rgba(255, 255, 255, 0.045);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 14px;
+    padding: 12px;
+}
+
+.glass-card-subtle:hover {
+    background-color: rgba(255, 255, 255, 0.07);
+    border-color: rgba(255, 255, 255, 0.13);
+}
+
+.media-frame {
+    border-radius: 12px;
+    background-color: rgba(0, 0, 0, 0.42);
+    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.35);
+}
+
+.rounded-art {
+    border-radius: 12px;
+}
+
+.rounded-art-sm {
+    border-radius: 8px;
+}
+
+.rounded-avatar {
+    border-radius: 999px;
+}
+
+.stream-badge {
+    background-color: rgba(12, 13, 18, 0.72);
+    color: rgba(255, 255, 255, 0.92);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 999px;
+    padding: 3px 9px;
+    font-size: 11px;
+    font-weight: 700;
+}
+
+/* Playback Controls */
+.play-pill-btn {
+    border-radius: 999px;
+    min-width: 44px;
+    min-height: 44px;
+    box-shadow: 0 6px 16px rgba(0, 0, 0, 0.32);
+    transition: all 150ms ease;
+}
+
+.control-icon-btn {
+    border-radius: 999px;
+    min-width: 32px;
+    min-height: 32px;
+    background-color: transparent;
+    transition: background-color 140ms ease;
+}
+
+.control-icon-btn:hover {
+    background-color: rgba(255, 255, 255, 0.10);
+}
+
+.control-icon-btn.active-toggle {
+    background-color: rgba(255, 255, 255, 0.16);
+    color: var(--accent-color);
+}
+
+.mini-pill-toggle {
+    border-radius: 999px;
+    padding: 5px 12px;
+    font-size: 12px;
+    font-weight: 600;
+    background-color: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    transition: all 150ms ease;
+}
+
+.mini-pill-toggle:hover {
+    background-color: rgba(255, 255, 255, 0.15);
+}
+
+.mini-pill-toggle:checked,
+.mini-pill-toggle.active-pill {
+    background-color: var(--accent-bg-color);
+    color: #ffffff;
+    border-color: rgba(255, 255, 255, 0.25);
+}
+
+/* Shelf horizontal scroll chevron buttons */
+.shelf-scroll-btn {
+    border-radius: 999px;
+    min-width: 30px;
+    min-height: 30px;
+    padding: 0;
+    background-color: rgba(255, 255, 255, 0.07);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+}
+
+.shelf-scroll-btn:hover {
+    background-color: rgba(255, 255, 255, 0.15);
+}
+
+/* Segmented Tabs inside Left Sidebar & Stage */
+.sidebar-tab-bar {
+    background-color: rgba(0, 0, 0, 0.24);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 12px;
+    padding: 3px;
+}
+
+.sidebar-tab-btn {
+    border-radius: 9px;
+    padding: 5px 10px;
+    font-size: 12px;
+    font-weight: 600;
+    background-color: transparent;
+    border: none;
+    color: rgba(255, 255, 255, 0.72);
+}
+
+.sidebar-tab-btn:hover {
+    color: #ffffff;
+    background-color: rgba(255, 255, 255, 0.06);
+}
+
+.sidebar-tab-btn:checked {
+    background-color: rgba(255, 255, 255, 0.15);
+    color: #ffffff;
+}
+
+/* YouTube Music Home Mood Chips */
+.mood-chip {
+    border-radius: 10px;
+    padding: 6px 14px;
+    font-weight: 600;
+    font-size: 13px;
+    background-color: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    color: rgba(255, 255, 255, 0.90);
+    transition: all 150ms ease;
+}
+
+.mood-chip:hover {
+    background-color: rgba(255, 255, 255, 0.16);
+    border-color: rgba(255, 255, 255, 0.18);
+}
+
+/* Quick Picks (Snelle keuzes) 4-row tiles */
+.quick-pick-tile {
+    border-radius: 12px;
+    padding: 6px 10px 6px 6px;
+    background-color: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    transition: all 150ms ease;
+}
+
+.quick-pick-tile:hover {
+    background-color: rgba(255, 255, 255, 0.10);
+    border-color: rgba(255, 255, 255, 0.15);
+}
+
+/* Shelf Media Cards */
+.media-card {
+    border-radius: 16px;
+    padding: 10px 10px 14px 10px;
+    background-color: rgba(255, 255, 255, 0.045);
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    transition: all 160ms ease;
+}
+
+.media-card:hover {
+    background-color: rgba(255, 255, 255, 0.10);
+    border-color: rgba(255, 255, 255, 0.16);
+    box-shadow: 0 10px 24px rgba(0, 0, 0, 0.28);
+}
+
+/* Track List Rows */
+.track-row {
+    border-radius: 10px;
+    padding: 6px 10px;
+    transition: background-color 140ms ease;
+}
+
+.track-row:hover {
+    background-color: rgba(255, 255, 255, 0.08);
+}
+
+.track-row-active {
+    background-color: rgba(255, 255, 255, 0.13);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+}
+
+/* Discovery Mood Gradient Tiles */
+.mood-tile {
+    border-radius: 14px;
+    padding: 14px 16px;
+    color: #ffffff;
+    font-weight: 700;
+    font-size: 13px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: 0 6px 16px rgba(0, 0, 0, 0.22);
+    transition: all 160ms ease;
+}
+
+.mood-tile:hover {
+    border-color: rgba(255, 255, 255, 0.34);
+    box-shadow: 0 10px 22px rgba(0, 0, 0, 0.32);
+}
+
+/* Synced Lyrics */
+.lyric-btn {
+    background: transparent;
+    border: none;
+    border-radius: 10px;
+    padding: 6px 10px;
+    transition: all 150ms ease;
+}
+
+.lyric-btn:hover {
+    background-color: rgba(255, 255, 255, 0.08);
+}
+
+.lyric-line-dim {
+    color: rgba(255, 255, 255, 0.48);
+    font-size: 13px;
+    font-weight: 600;
+}
+
+.lyric-line-active {
+    font-size: 15px;
+    font-weight: 800;
+}
+
+.stage-lyric-dim {
+    color: rgba(255, 255, 255, 0.42);
+    font-size: 22px;
+    font-weight: 700;
+}
+
+.stage-lyric-active {
+    color: #ffffff;
+    font-size: 27px;
+    font-weight: 800;
+}
+
+/* Typography helpers */
+.section-heading {
+    font-size: 20px;
+    font-weight: 800;
+    letter-spacing: -0.2px;
+}
+
+.section-sub {
+    font-size: 11px;
+    font-weight: 700;
+    color: rgba(255, 255, 255, 0.56);
+    text-transform: uppercase;
+    letter-spacing: 0.8px;
+}
+
+.card-title {
+    font-size: 13.5px;
+    font-weight: 700;
+}
+
+.card-subtitle {
+    font-size: 12px;
+    color: rgba(255, 255, 255, 0.65);
+}
+
+.learn-heading {
+    font-size: 11px;
+    font-weight: 800;
+    letter-spacing: 0.7px;
+    text-transform: uppercase;
+    color: rgba(255, 255, 255, 0.58);
+}
+
+.learn-body {
+    font-size: 13px;
+    color: rgba(255, 255, 255, 0.86);
+    line-height: 1.45;
+}
+
+.profile-pill {
+    border-radius: 999px;
+    padding: 4px 12px 4px 8px;
+    background-color: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.profile-pill:hover {
+    background-color: rgba(255, 255, 255, 0.15);
+}
+
+.link-subtle {
+    background: transparent;
+    border: none;
+    padding: 0;
+    min-height: 0;
+    color: rgba(255, 255, 255, 0.74);
+}
+
+.link-subtle:hover {
+    color: #ffffff;
+    text-decoration: underline;
+}
+
+.hero-card {
+    border-radius: 18px;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.30);
+}
+
+.surprise-banner {
+    border-radius: 18px;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    padding: 18px 22px;
+}
+
+.tag-chip {
+    border-radius: 999px;
+    padding: 3px 10px;
+    font-size: 11px;
+    font-weight: 700;
+    background-color: rgba(255, 255, 255, 0.10);
+    color: rgba(255, 255, 255, 0.88);
+}

@@ -1,0 +1,29 @@
+app-id: nl.ytmgnome.App
+runtime: org.gnome.Platform
+runtime-version: '51'
+sdk: org.gnome.Sdk
+command: ytmgnome
+
+finish-args:
+  - --share=ipc
+  - --socket=fallback-x11
+  - --socket=wayland
+  - --device=dri
+  - --socket=pulseaudio
+  - --share=network
+  - --own-name=org.mpris.MediaPlayer2.ytmgnome
+
+modules:
+  - python3-deps.json
+
+  - name: ytmgnome
+    buildsystem: simple
+    build-commands:
+      - pip3 install --verbose --no-index --prefix=${FLATPAK_DEST} --no-build-isolation --no-deps .
+      - install -Dm644 data/nl.ytmgnome.App.desktop ${FLATPAK_DEST}/share/applications/nl.ytmgnome.App.desktop
+      - install -Dm644 data/nl.ytmgnome.App.metainfo.xml ${FLATPAK_DEST}/share/metainfo/nl.ytmgnome.App.metainfo.xml
+      - install -Dm644 assets/icons/nl.ytmgnome.App.svg ${FLATPAK_DEST}/share/icons/hicolor/scalable/apps/nl.ytmgnome.App.svg
+      - install -Dm644 assets/icons/nl.ytmgnome.App-symbolic.svg ${FLATPAK_DEST}/share/icons/hicolor/symbolic/apps/nl.ytmgnome.App-symbolic.svg
+    sources:
+      - type: dir
+        path: ..

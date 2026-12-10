@@ -1,0 +1,12 @@
+[Desktop Entry]
+Name=YTMGnome
+GenericName=YouTube Music Player
+Comment=Native GNOME YouTube Music met gesynchroniseerde lyrics, video en profielen
+Exec=ytmgnome
+Icon=nl.ytmgnome.App
+Terminal=false
+Type=Application
+Categories=AudioVideo;Audio;Music;Player;GTK;
+Keywords=YouTube;Music;Lyrics;Video;GNOME;Streaming;
+StartupNotify=true
+StartupWMClass=nl.ytmgnome.App

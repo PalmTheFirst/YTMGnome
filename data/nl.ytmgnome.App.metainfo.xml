@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>nl.ytmgnome.App</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+
+  <name>YTMGnome</name>
+  <summary>Native GNOME YouTube Music speler met gesynchroniseerde lyrics, video en profielen</summary>
+
+  <description>
+    <p>
+      YTMGnome is een native GTK4 en Libadwaita desktop-applicatie voor YouTube Music,
+      ontworpen in moderne GNOME-stijl met zachte blur- en dynamische gradiënteffecten.
+    </p>
+    <ul>
+      <li>Authentieke YouTube Music Home met Mood-filterchips en Snelle keuzes (Quick Picks)</li>
+      <li>Linker Mini-Player met achtergrondverhalen over artiest, album en nummer</li>
+      <li>Gesynchroniseerde songteksten (LRCLIB en YouTube Music) met klik-om-te-spoelen</li>
+      <li>HD videoclip-ondersteuning via GStreamer met naadloze Audio/Video-schakelaar</li>
+      <li>Volledige ondersteuning voor meerdere profielen en YouTube Brand Accounts</li>
+    </ul>
+  </description>
+
+  <launchable type="desktop-id">nl.ytmgnome.App.desktop</launchable>
+  <icon type="stock">nl.ytmgnome.App</icon>
+
+  <categories>
+    <category>AudioVideo</category>
+    <category>Audio</category>
+    <category>Music</category>
+    <category>Player</category>
+  </categories>
+
+  <developer id="nl.ytmgnome">
+    <name>YTMGnome Contributors</name>
+  </developer>
+
+  <url type="homepage">https://music.youtube.com</url>
+
+  <branding>
+    <color type="primary" scheme_preference="light">#3584e4</color>
+    <color type="primary" scheme_preference="dark">#9141ac</color>
+  </branding>
+
+  <content_rating type="oars-1.1" />
+
+  <requires>
+    <display_length compare="ge">768</display_length>
+  </requires>
+
+  <recommends>
+    <control>pointing</control>
+    <control>keyboard</control>
+  </recommends>
+
+  <releases>
+    <release version="1.0.0" date="2026-12-10">
+      <description>
+        <p>Eerste release van YTMGnome met YouTube Music Home, synced lyrics, video, linker leer-zijbalk en Brand Account profielen.</p>
+      </description>
+    </release>
+  </releases>
+</component>

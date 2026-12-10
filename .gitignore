@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+
+# Tool caches & local editor config
+.ruff_cache/
+.mypy_cache/
+pyrightconfig.json
+
+# Flatpak build outputs
+YTMGnome.flatpak
+*.flatpak
+.flatpak-builder/
+repo/
+build-dir/
+
+# Local agent/editor workspace artifacts
+skills/

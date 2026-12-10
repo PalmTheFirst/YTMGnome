@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ytmgnome"
+version = "1.0.0"
+description = "Native GNOME YouTube Music client with synced lyrics, video, blur/gradients, and Brand Account profiles"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "GPL-3.0-or-later"
+dependencies = [
+    "ytmusicapi>=1.10.0",
+    "yt-dlp>=2025.1.0",
+    "requests>=2.28.0",
+    "pillow>=10.0.0",
+]
+
+[project.gui-scripts]
+ytmgnome = "ytmgnome.app:main"
+
+[tool.setuptools.packages.find]
+include = ["ytmgnome*"]
+
+[tool.setuptools.package-data]
+"ytmgnome.ui" = ["*.css"]
+
+[tool.basedpyright]
+typeCheckingMode = "standard"
+include = ["ytmgnome"]
+exclude = ["skills", "**/__pycache__"]
+reportMissingModuleSource = false
+
+[tool.ruff]
+target-version = "py312"
+line-length = 110
+exclude = ["skills"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "PIE", "RUF"]
+ignore = ["E501", "E402"]
