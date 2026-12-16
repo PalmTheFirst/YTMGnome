@@ -2,7 +2,7 @@
 
 Combines YouTube Music metadata (artist bio, subscribers, related artists, album
 release year, album tracklist, song details) with Wikipedia summaries (Dutch/English)
-with strict title validation so Track, Artist, and Album facts never mix up.
+fetched concurrently for fast UI loading.
 """
 
 from __future__ import annotations
@@ -10,6 +10,7 @@ from __future__ import annotations
 import re
 import threading
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -179,127 +180,158 @@ class KnowledgeService:
         elif track.get("artist_text"):
             k.artist_name = str(track["artist_text"]).split(",")[0].strip()
 
-        # 1. Song details from YouTube Music
-        if video_id:
-            try:
-                song = self._ytm.get_song(video_id)
-                vd = song.get("videoDetails") or {}
-                mf = song.get("microformat", {}).get("microformatDataRenderer", {})
-                if vd.get("viewCount"):
-                    k.track_views = _format_views(vd["viewCount"])
-                if not k.artist_name and vd.get("author"):
-                    k.artist_name = vd["author"]
-                if not k.artist_id and vd.get("channelId"):
-                    k.artist_id = vd["channelId"]
-                pub = mf.get("publishDate") or mf.get("uploadDate") or ""
-                if pub:
-                    k.track_year = str(pub)[:4]
-                k.track_category = mf.get("category") or ""
-            except Exception:
-                pass
-
-        # 2. Fill missing artist_id / album_id via watch playlist
-        if video_id and (not k.artist_id or not k.album_id):
-            try:
-                wp = self._ytm.get_watch_playlist(video_id=video_id, limit=1)
-                wp_tracks = wp.get("tracks") or []
-                if wp_tracks:
-                    t0 = normalize_track(wp_tracks[0])
-                    if not k.artist_id and t0["artists"]:
-                        k.artist_id = t0["artists"][0].get("id", "")
-                    if not k.album_id and t0["album_id"]:
-                        k.album_id = t0["album_id"]
-                        k.album_title = k.album_title or t0["album_name"]
-            except Exception:
-                pass
-
-        # 3. Artist details from YouTube Music
-        if k.artist_id:
-            try:
-                art = self._ytm.get_artist(k.artist_id)
-                k.artist_name = art.get("name") or k.artist_name
-                k.artist_bio = (art.get("description") or "").strip()
-                k.artist_subscribers = art.get("subscribers") or ""
-                k.artist_avatar = best_thumbnail(art.get("thumbnails"), 240)
-                k.related_artists = (art.get("related") or {}).get("results", [])[:8]
-                raw_songs = (art.get("songs") or {}).get("results", [])[:5]
-                k.artist_top_songs = [normalize_track(s) for s in raw_songs if s.get("videoId")]
-            except Exception:
-                pass
-
-        # 4. Album details from YouTube Music
-        if k.album_id:
-            try:
-                alb = self._ytm.get_album(k.album_id)
-                k.album_title = alb.get("title") or k.album_title
-                k.album_year = str(alb.get("year") or k.track_year or "")
-                k.album_type = alb.get("type") or "Album"
-                k.album_cover = best_thumbnail(alb.get("thumbnails"), 240)
-                k.album_description = (alb.get("description") or "").strip()
-                raw_tracks = alb.get("tracks") or []
-                k.album_track_count = int(alb.get("trackCount") or len(raw_tracks))
-                k.album_tracks = []
-                for tr in raw_tracks:
-                    nt = normalize_track(tr)
-                    if not nt["thumbnail"]:
-                        nt["thumbnail"] = k.album_cover
-                    if not nt["thumbnail_hd"]:
-                        nt["thumbnail_hd"] = k.album_cover
-                    if not nt["album_name"]:
-                        nt["album_name"] = k.album_title
-                    if not nt["album_id"]:
-                        nt["album_id"] = k.album_id
-                    k.album_tracks.append(nt)
-                if k.album_year and not k.track_year:
-                    k.track_year = k.album_year
-            except Exception:
-                pass
-
-        # 5. Wikipedia enrichment with strict title verification
-        if k.artist_name:
-            summary, desc, url = _wiki_summary(
-                k.artist_name,
-                must_match_title=k.artist_name,
-                langs=("nl", "en"),
-                qualifier="muziek",
+        # Phase 1: Fetch song details and watch-playlist metadata in parallel
+        with ThreadPoolExecutor(max_workers=4, thread_name_prefix="know") as pool:
+            f_song = pool.submit(self._ytm.get_song, video_id) if video_id else None
+            f_wp = (
+                pool.submit(self._ytm.get_watch_playlist, video_id, None, 1)
+                if video_id and (not k.artist_id or not k.album_id)
+                else None
             )
-            if not summary:
-                summary, desc, url = _wiki_summary(
-                    k.artist_name,
-                    must_match_title=k.artist_name,
-                    langs=("nl", "en"),
+
+            if f_song is not None:
+                try:
+                    song = f_song.result()
+                    vd = song.get("videoDetails") or {}
+                    mf = song.get("microformat", {}).get("microformatDataRenderer", {})
+                    if vd.get("viewCount"):
+                        k.track_views = _format_views(vd["viewCount"])
+                    if not k.artist_name and vd.get("author"):
+                        k.artist_name = vd["author"]
+                    if not k.artist_id and vd.get("channelId"):
+                        k.artist_id = vd["channelId"]
+                    pub = mf.get("publishDate") or mf.get("uploadDate") or ""
+                    if pub:
+                        k.track_year = str(pub)[:4]
+                    k.track_category = mf.get("category") or ""
+                except Exception:
+                    pass
+
+            if f_wp is not None:
+                try:
+                    wp = f_wp.result()
+                    wp_tracks = wp.get("tracks") or []
+                    if wp_tracks:
+                        t0 = normalize_track(wp_tracks[0])
+                        if not k.artist_id and t0["artists"]:
+                            k.artist_id = t0["artists"][0].get("id", "")
+                        if not k.album_id and t0["album_id"]:
+                            k.album_id = t0["album_id"]
+                            k.album_title = k.album_title or t0["album_name"]
+                except Exception:
+                    pass
+
+            # Phase 2: Fetch Artist, Album, and Wikipedia summaries concurrently
+            f_art = pool.submit(self._ytm.get_artist, k.artist_id) if k.artist_id else None
+            f_alb = pool.submit(self._ytm.get_album, k.album_id) if k.album_id else None
+
+            def _fetch_artist_wiki(name: str) -> tuple[str, str, str]:
+                s, d, u = _wiki_summary(name, must_match_title=name, langs=("nl", "en"), qualifier="muziek")
+                if not s:
+                    s, d, u = _wiki_summary(name, must_match_title=name, langs=("nl", "en"))
+                return s, d, u
+
+            f_art_wiki = pool.submit(_fetch_artist_wiki, k.artist_name) if k.artist_name else None
+            clean_title = _clean_song_title(k.track_title)
+            f_trk_wiki = (
+                pool.submit(
+                    _wiki_summary,
+                    f"{clean_title} {k.artist_name}",
+                    clean_title,
+                    ("nl", "en"),
+                    "song",
                 )
-            k.artist_wiki_summary = summary
-            k.artist_wiki_desc = desc
-            k.artist_wiki_url = url
-
-        clean_title = _clean_song_title(k.track_title)
-        if clean_title and k.artist_name:
-            tsum, _, turl = _wiki_summary(
-                f"{clean_title} {k.artist_name}",
-                must_match_title=clean_title,
-                langs=("nl", "en"),
-                qualifier="song",
+                if clean_title and k.artist_name
+                else None
             )
-            if tsum and tsum[:60] != k.artist_wiki_summary[:60]:
-                k.track_wiki_summary = tsum
-                k.track_wiki_url = turl
-
-        if k.album_title and k.album_title.lower() != clean_title.lower():
-            asum, _, _ = _wiki_summary(
-                f"{k.album_title} {k.artist_name}",
-                must_match_title=k.album_title,
-                langs=("nl", "en"),
-                qualifier="album",
+            f_alb_wiki = (
+                pool.submit(
+                    _wiki_summary,
+                    f"{k.album_title} {k.artist_name}",
+                    k.album_title,
+                    ("nl", "en"),
+                    "album",
+                )
+                if k.album_title and k.album_title.lower() != clean_title.lower()
+                else None
             )
-            if (
-                asum
-                and asum[:60] != k.artist_wiki_summary[:60]
-                and asum[:60] != k.track_wiki_summary[:60]
-            ):
-                k.album_wiki_summary = asum
 
-        if video_id:
+            if f_art is not None:
+                try:
+                    art = f_art.result()
+                    k.artist_name = art.get("name") or k.artist_name
+                    k.artist_bio = (art.get("description") or "").strip()
+                    k.artist_subscribers = art.get("subscribers") or ""
+                    k.artist_avatar = best_thumbnail(art.get("thumbnails"), 240)
+                    k.related_artists = (art.get("related") or {}).get("results", [])[:8]
+                    raw_songs = (art.get("songs") or {}).get("results", [])[:5]
+                    k.artist_top_songs = [normalize_track(s) for s in raw_songs if s.get("videoId")]
+                except Exception:
+                    pass
+
+            if f_alb is not None:
+                try:
+                    alb = f_alb.result()
+                    k.album_title = alb.get("title") or k.album_title
+                    k.album_year = str(alb.get("year") or k.track_year or "")
+                    k.album_type = alb.get("type") or "Album"
+                    k.album_cover = best_thumbnail(alb.get("thumbnails"), 240)
+                    k.album_description = (alb.get("description") or "").strip()
+                    raw_tracks = alb.get("tracks") or []
+                    k.album_track_count = int(alb.get("trackCount") or len(raw_tracks))
+                    k.album_tracks = []
+                    for tr in raw_tracks:
+                        nt = normalize_track(tr)
+                        if not nt["thumbnail"]:
+                            nt["thumbnail"] = k.album_cover
+                        if not nt["thumbnail_hd"]:
+                            nt["thumbnail_hd"] = k.album_cover
+                        if not nt["album_name"]:
+                            nt["album_name"] = k.album_title
+                        if not nt["album_id"]:
+                            nt["album_id"] = k.album_id
+                        k.album_tracks.append(nt)
+                    if k.album_year and not k.track_year:
+                        k.track_year = k.album_year
+                except Exception:
+                    pass
+
+            if f_art_wiki is not None:
+                try:
+                    k.artist_wiki_summary, k.artist_wiki_desc, k.artist_wiki_url = f_art_wiki.result()
+                except Exception:
+                    pass
+
+            if f_trk_wiki is not None:
+                try:
+                    tsum, _, turl = f_trk_wiki.result()
+                    if tsum and tsum[:60] != k.artist_wiki_summary[:60]:
+                        k.track_wiki_summary = tsum
+                        k.track_wiki_url = turl
+                except Exception:
+                    pass
+
+            if f_alb_wiki is not None:
+                try:
+                    asum, _, _ = f_alb_wiki.result()
+                    if (
+                        asum
+                        and asum[:60] != k.artist_wiki_summary[:60]
+                        and asum[:60] != k.track_wiki_summary[:60]
+                    ):
+                        k.album_wiki_summary = asum
+                except Exception:
+                    pass
+
+        # Only cache if we got meaningful metadata
+        has_data = bool(
+            k.artist_bio
+            or k.artist_wiki_summary
+            or k.track_wiki_summary
+            or k.album_tracks
+            or k.track_views
+        )
+        if video_id and has_data:
             with self._lock:
                 self._cache[video_id] = k
         return k

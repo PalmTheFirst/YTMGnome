@@ -10,7 +10,8 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import GLib, Gtk
+gi.require_version("Graphene", "1.0")
+from gi.repository import Gdk, GLib, Graphene, Gtk
 
 from ytmgnome.services.image_cache import ImageCache
 from ytmgnome.services.lyrics_service import LyricsResult, LyricsService
@@ -155,14 +156,20 @@ class StageView(Gtk.Box):
         player.connect("position-updated", self._on_position_updated)
         player.connect("video-mode-changed", self._on_video_mode_changed)
 
+        if player.current_track is not None:
+            self._on_track_changed()
+
     def set_mode(self, mode: str) -> None:
-        if mode == "video":
-            self._btn_video.set_active(True)
-        elif mode == "split":
-            self._btn_split.set_active(True)
+        target_btn = (
+            self._btn_video
+            if mode == "video"
+            else (self._btn_split if mode == "split" else self._btn_lyrics)
+        )
+        if not target_btn.get_active():
+            # Activating triggers the toggled handler -> _apply_mode(mode)
+            target_btn.set_active(True)
         else:
-            self._btn_lyrics.set_active(True)
-        self._apply_mode(mode)
+            self._apply_mode(mode)
 
     def _apply_mode(self, mode: str) -> None:
         if mode == "video":
@@ -195,7 +202,12 @@ class StageView(Gtk.Box):
 
     def _render_empty_lyrics(self) -> None:
         self._clear_lyrics()
-        empty = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+        empty = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=12,
+            halign=Gtk.Align.CENTER,
+            valign=Gtk.Align.CENTER,
+        )
         empty.set_margin_top(60)
         ico = Gtk.Image.new_from_icon_name("audio-input-microphone-symbolic")
         ico.set_pixel_size(48)
@@ -215,10 +227,16 @@ class StageView(Gtk.Box):
         track = self._player.current_track
         if not track:
             return
-        self._current_video_id = track.get("videoId", "")
+        vid = track.get("videoId", "")
+        self._current_video_id = vid
         art = track.get("thumbnail_hd") or track.get("thumbnail") or ""
         if art:
-            self._image_cache.load_async(art, lambda tex: self._cover_pic.set_paintable(tex) if tex else None)
+
+            def _set_cover(tex: Gdk.Texture | None) -> None:
+                if tex and vid == self._current_video_id:
+                    self._cover_pic.set_paintable(tex)
+
+            self._image_cache.load_async(art, _set_cover)
         self._update_media_child()
         self._load_lyrics(track)
 
@@ -281,7 +299,6 @@ class StageView(Gtk.Box):
                 btn.connect("clicked", lambda _b, t=line.time_sec: self._player.seek(t))
                 self._lyrics_box.append(btn)
                 self._lyric_widgets.append((line.time_sec, btn, lbl))
-            # Immediately highlight the current (or first) lyric line so Stage looks alive right away
             self._sync_to_position(self._player.position, auto_scroll=False)
         elif res.plain_text:
             lbl = Gtk.Label(label=res.plain_text, xalign=0.0, wrap=True)
@@ -308,19 +325,17 @@ class StageView(Gtk.Box):
         if 0 <= self._active_idx < len(self._lyric_widgets):
             _, _, old_lbl = self._lyric_widgets[self._active_idx]
             old_lbl.remove_css_class("stage-lyric-active")
-            old_lbl.remove_css_class("lyric-line-active")
             old_lbl.add_css_class("stage-lyric-dim")
         self._active_idx = idx
         if 0 <= idx < len(self._lyric_widgets):
             _, btn, new_lbl = self._lyric_widgets[idx]
             new_lbl.remove_css_class("stage-lyric-dim")
             new_lbl.add_css_class("stage-lyric-active")
-            new_lbl.add_css_class("lyric-line-active")
-            if auto_scroll:
+            if auto_scroll and self._lyrics_scroll.get_visible():
                 vadj = self._lyrics_scroll.get_vadjustment()
-                alloc = btn.get_allocation()
-                if alloc.y > 0 and vadj.get_page_size() > 0:
-                    target = max(0.0, alloc.y - vadj.get_page_size() * 0.35)
+                ok, pt = btn.compute_point(self._lyrics_box, Graphene.Point.zero())
+                if ok and pt.y >= 0 and vadj.get_page_size() > 0:
+                    target = max(0.0, pt.y - vadj.get_page_size() * 0.35)
                     vadj.set_value(min(target, max(0.0, vadj.get_upper() - vadj.get_page_size())))
 
     def _on_position_updated(self, _player: PlayerEngine, pos: float, _dur: float) -> None:

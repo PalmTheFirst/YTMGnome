@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import threading
 from collections.abc import Callable
 from typing import Any
@@ -11,7 +12,8 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Gdk, GLib, Gtk, Pango
+gi.require_version("Graphene", "1.0")
+from gi.repository import Gdk, GLib, Graphene, Gtk, Pango
 
 from ytmgnome.services.image_cache import ImageCache
 from ytmgnome.services.knowledge_service import KnowledgeService, TrackKnowledge
@@ -48,6 +50,8 @@ class LeftMiniPlayerSidebar(Gtk.Box):
         self._on_notify = on_notify
 
         self._seeking = False
+        self._seek_debounce_id = 0
+        self._pending_seek_val: float | None = None
         self._current_video_id = ""
         self._current_knowledge: TrackKnowledge | None = None
         self._current_lyrics: LyricsResult | None = None
@@ -78,6 +82,8 @@ class LeftMiniPlayerSidebar(Gtk.Box):
         player.connect("video-mode-changed", self._on_video_mode_changed)
         player.connect("stream-info-changed", self._on_stream_info_changed)
         player.connect("buffering-changed", self._on_buffering_changed)
+        player.connect("playback-options-changed", self._on_playback_options_changed)
+        player.connect("volume-changed", self._on_volume_changed)
 
     # --- Top Mini Player Card ---
 
@@ -183,13 +189,19 @@ class LeftMiniPlayerSidebar(Gtk.Box):
         self._title_lbl.set_ellipsize(Pango.EllipsizeMode.END)
         meta_text.append(self._title_lbl)
 
-        self._artist_btn = Gtk.Button(label="Kies een mood of nummer rechts")
+        self._artist_lbl = Gtk.Label(label="Kies een mood of nummer rechts", xalign=0.0)
+        self._artist_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        self._artist_btn = Gtk.Button()
+        self._artist_btn.set_child(self._artist_lbl)
         self._artist_btn.add_css_class("link-subtle")
         self._artist_btn.set_halign(Gtk.Align.START)
         self._artist_btn.connect("clicked", self._on_artist_clicked)
         meta_text.append(self._artist_btn)
 
-        self._album_btn = Gtk.Button(label="")
+        self._album_lbl = Gtk.Label(label="", xalign=0.0)
+        self._album_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        self._album_btn = Gtk.Button()
+        self._album_btn.set_child(self._album_lbl)
         self._album_btn.add_css_class("link-subtle")
         self._album_btn.set_halign(Gtk.Align.START)
         self._album_btn.set_visible(False)
@@ -198,19 +210,19 @@ class LeftMiniPlayerSidebar(Gtk.Box):
 
         meta_row.append(meta_text)
 
-        # Verified Adwaita Star/Like Toggle (no broken red emoji heart!)
+        # Verified Adwaita Star/Like Toggle
         self._like_btn = Gtk.ToggleButton()
         self._like_btn.set_icon_name("non-starred-symbolic")
         self._like_btn.set_tooltip_text("Leuk vinden (YouTube Music)")
         self._like_btn.add_css_class("flat")
         self._like_btn.add_css_class("control-icon-btn")
         self._like_btn.set_valign(Gtk.Align.CENTER)
-        self._like_btn.connect("toggled", self._on_like_toggled)
+        self._like_handler_id = self._like_btn.connect("toggled", self._on_like_toggled)
         meta_row.append(self._like_btn)
 
         inner.append(meta_row)
 
-        # Seekbar + Timestamps
+        # Seekbar + Timestamps (drag-safe, debounced seeking — never floods GStreamer!)
         seek_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         seek_box.add_css_class("mini-seek")
         self._seek_adj = Gtk.Adjustment(value=0, lower=0, upper=100, step_increment=1, page_increment=10)
@@ -218,6 +230,13 @@ class LeftMiniPlayerSidebar(Gtk.Box):
         self._seek_scale.set_draw_value(False)
         self._seek_scale.set_hexpand(True)
         self._seek_scale.connect("change-value", self._on_seek_change_value)
+
+        seek_drag = Gtk.GestureClick()
+        seek_drag.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        seek_drag.connect("pressed", self._on_seek_pressed)
+        seek_drag.connect("released", self._on_seek_released)
+        seek_drag.connect("stopped", self._on_seek_released)
+        self._seek_scale.add_controller(seek_drag)
         seek_box.append(self._seek_scale)
 
         time_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
@@ -241,7 +260,7 @@ class LeftMiniPlayerSidebar(Gtk.Box):
         self._shuffle_btn.set_tooltip_text("Shuffle")
         self._shuffle_btn.add_css_class("flat")
         self._shuffle_btn.add_css_class("control-icon-btn")
-        self._shuffle_btn.connect("toggled", self._on_shuffle_toggled)
+        self._shuffle_handler_id = self._shuffle_btn.connect("toggled", self._on_shuffle_toggled)
         ctrl_row.append(self._shuffle_btn)
 
         prev_btn = Gtk.Button.new_from_icon_name("media-skip-backward-symbolic")
@@ -298,27 +317,29 @@ class LeftMiniPlayerSidebar(Gtk.Box):
         stage_lyrics_btn.connect("clicked", lambda *_: self._on_open_stage("lyrics"))
         util_row.append(stage_lyrics_btn)
 
-        vol_btn = Gtk.MenuButton()
-        vol_btn.set_icon_name("audio-volume-high-symbolic")
-        vol_btn.add_css_class("mini-pill-toggle")
-        vol_btn.set_tooltip_text("Volume")
+        self._vol_btn = Gtk.MenuButton()
+        self._vol_btn.add_css_class("mini-pill-toggle")
+        self._vol_btn.set_tooltip_text("Volume")
         vol_pop = Gtk.Popover()
         vol_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         vol_box.set_margin_top(6)
         vol_box.set_margin_bottom(6)
         vol_box.set_margin_start(10)
         vol_box.set_margin_end(10)
-        vol_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0.0, 1.0, 0.05)
-        vol_scale.set_size_request(140, -1)
-        vol_scale.set_draw_value(False)
-        vol_scale.set_value(self._player.volume)
-        vol_scale.connect("value-changed", lambda s: self._player.set_volume(s.get_value()))
+        self._vol_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0.0, 1.0, 0.05)
+        self._vol_scale.set_size_request(140, -1)
+        self._vol_scale.set_draw_value(False)
+        self._vol_scale.set_value(self._player.volume)
+        self._vol_handler_id = self._vol_scale.connect(
+            "value-changed", lambda s: self._player.set_volume(s.get_value())
+        )
+        self._update_volume_icon(self._player.volume)
         vol_box.append(Gtk.Image.new_from_icon_name("audio-volume-low-symbolic"))
-        vol_box.append(vol_scale)
+        vol_box.append(self._vol_scale)
         vol_box.append(Gtk.Image.new_from_icon_name("audio-volume-high-symbolic"))
         vol_pop.set_child(vol_box)
-        vol_btn.set_popover(vol_pop)
-        util_row.append(vol_btn)
+        self._vol_btn.set_popover(vol_pop)
+        util_row.append(self._vol_btn)
 
         inner.append(util_row)
         return card
@@ -383,6 +404,7 @@ class LeftMiniPlayerSidebar(Gtk.Box):
         self._queue_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         self._queue_box.set_margin_bottom(12)
         queue_scroll.set_child(self._queue_box)
+        self._refresh_queue()
         self._body_stack.add_named(queue_scroll, "queue")
 
         self._tab_info.connect("toggled", lambda b: b.get_active() and self._body_stack.set_visible_child_name("info"))
@@ -405,39 +427,81 @@ class LeftMiniPlayerSidebar(Gtk.Box):
 
     # --- Player Signal Handlers ---
 
-    def _set_like_visual(self, liked: bool) -> None:
+    def _set_like_state_silent(self, liked: bool) -> None:
+        self._like_btn.handler_block(self._like_handler_id)
+        self._like_btn.set_active(liked)
         self._like_btn.set_icon_name("starred-symbolic" if liked else "non-starred-symbolic")
         if liked:
             self._like_btn.add_css_class("like-btn-active")
         else:
             self._like_btn.remove_css_class("like-btn-active")
+        self._like_btn.handler_unblock(self._like_handler_id)
+
+    def _update_volume_icon(self, vol: float) -> None:
+        if vol <= 0.01:
+            ico = "audio-volume-muted-symbolic"
+        elif vol < 0.35:
+            ico = "audio-volume-low-symbolic"
+        elif vol < 0.72:
+            ico = "audio-volume-medium-symbolic"
+        else:
+            ico = "audio-volume-high-symbolic"
+        self._vol_btn.set_icon_name(ico)
+
+    def _on_volume_changed(self, _player: PlayerEngine, vol: float) -> None:
+        self._vol_scale.handler_block(self._vol_handler_id)
+        self._vol_scale.set_value(vol)
+        self._vol_scale.handler_unblock(self._vol_handler_id)
+        self._update_volume_icon(vol)
+
+    def _on_playback_options_changed(self, *_args: Any) -> None:
+        shuf = self._player.shuffle
+        self._shuffle_btn.handler_block(self._shuffle_handler_id)
+        self._shuffle_btn.set_active(shuf)
+        self._shuffle_btn.handler_unblock(self._shuffle_handler_id)
+        if shuf:
+            self._shuffle_btn.add_css_class("active-toggle")
+        else:
+            self._shuffle_btn.remove_css_class("active-toggle")
+
+        mode = self._player.repeat
+        if mode == RepeatMode.OFF:
+            self._repeat_btn.set_icon_name("media-playlist-repeat-symbolic")
+            self._repeat_btn.set_tooltip_text("Herhalen: Uit")
+            self._repeat_btn.remove_css_class("active-toggle")
+        elif mode == RepeatMode.ALL:
+            self._repeat_btn.set_icon_name("media-playlist-repeat-symbolic")
+            self._repeat_btn.set_tooltip_text("Herhalen: Wachtrij")
+            self._repeat_btn.add_css_class("active-toggle")
+        else:
+            self._repeat_btn.set_icon_name("media-playlist-repeat-song-symbolic")
+            self._repeat_btn.set_tooltip_text("Herhalen: Dit nummer")
+            self._repeat_btn.add_css_class("active-toggle")
 
     def _on_track_changed(self, *_args: Any) -> None:
         track = self._player.current_track
         if not track:
             return
-        self._current_video_id = track.get("videoId", "")
+        vid = track.get("videoId", "")
+        self._current_video_id = vid
         self._current_knowledge = None
 
         self._title_lbl.set_label(track.get("title", "Onbekend nummer"))
-        self._artist_btn.set_label(track.get("artist_text", "Onbekende artiest"))
+        self._artist_lbl.set_label(track.get("artist_text", "Onbekende artiest"))
         alb = track.get("album_name", "")
         if alb:
-            self._album_btn.set_label(alb)
+            self._album_lbl.set_label(alb)
             self._album_btn.set_visible(True)
         else:
             self._album_btn.set_visible(False)
 
-        liked = track.get("likeStatus") == "LIKE"
-        self._like_btn.handler_block_by_func(self._on_like_toggled)
-        self._like_btn.set_active(liked)
-        self._set_like_visual(liked)
-        self._like_btn.handler_unblock_by_func(self._on_like_toggled)
+        self._set_like_state_silent(track.get("likeStatus") == "LIKE")
 
         art_url = track.get("thumbnail_hd") or track.get("thumbnail") or ""
         if art_url:
+
             def _set_art(tex: Gdk.Texture | None) -> None:
-                if tex:
+                if tex and vid == self._current_video_id:
                     self._art_pic.set_paintable(tex)
                     if not self._player.video_mode:
                         self._media_stack.set_visible_child_name("art")
@@ -449,13 +513,11 @@ class LeftMiniPlayerSidebar(Gtk.Box):
 
         self._load_knowledge_async(track)
         self._load_lyrics_async(track)
-        self._refresh_queue()
 
     def _on_state_changed(self, _player: PlayerEngine, playing: bool) -> None:
         self._play_btn.set_icon_name(
             "media-playback-pause-symbolic" if playing else "media-playback-start-symbolic"
         )
-        # Ensure spinner never lingers once stream is loaded/paused
         if self._player.current_stream is not None:
             self._spinner.set_visible(False)
             self._spinner.stop()
@@ -492,10 +554,11 @@ class LeftMiniPlayerSidebar(Gtk.Box):
         self._stream_badge.set_visible(True)
 
     def _on_position_updated(self, _player: PlayerEngine, pos: float, dur: float) -> None:
-        if dur > 0 and not self._seeking:
-            self._seek_adj.set_upper(dur)
-            self._seek_adj.set_value(min(pos, dur))
-        self._elapsed_lbl.set_label(format_time(pos))
+        if not self._seeking:
+            if dur > 0:
+                self._seek_adj.set_upper(dur)
+                self._seek_adj.set_value(min(pos, dur))
+            self._elapsed_lbl.set_label(format_time(pos))
         self._total_lbl.set_label(format_time(dur))
         self._sync_lyrics_to_position(pos)
 
@@ -504,31 +567,44 @@ class LeftMiniPlayerSidebar(Gtk.Box):
 
     # --- Control Callbacks ---
 
+    def _on_seek_pressed(self, *_args: Any) -> None:
+        self._seeking = True
+
+    def _on_seek_released(self, *_args: Any) -> None:
+        if not self._seeking:
+            return
+        self._seeking = False
+        if self._seek_debounce_id:
+            with contextlib.suppress(Exception):
+                GLib.source_remove(self._seek_debounce_id)
+            self._seek_debounce_id = 0
+        target = self._pending_seek_val if self._pending_seek_val is not None else self._seek_adj.get_value()
+        self._pending_seek_val = None
+        self._player.seek(target)
+
     def _on_seek_change_value(self, _scale: Gtk.Scale, _scroll: Any, value: float) -> bool:
-        self._player.seek(value)
+        clamped = max(0.0, min(value, self._seek_adj.get_upper()))
+        self._elapsed_lbl.set_label(format_time(clamped))
+        self._pending_seek_val = clamped
+        if not self._seeking:
+            # Keyboard arrow / scroll-wheel seek: debounce slightly so rapid key repeats stay smooth
+            if self._seek_debounce_id:
+                with contextlib.suppress(Exception):
+                    GLib.source_remove(self._seek_debounce_id)
+            self._seek_debounce_id = GLib.timeout_add(120, self._commit_debounced_seek, clamped)
+        return False
+
+    def _commit_debounced_seek(self, target: float) -> bool:
+        self._seek_debounce_id = 0
+        self._pending_seek_val = None
+        self._player.seek(target)
         return False
 
     def _on_shuffle_toggled(self, btn: Gtk.ToggleButton) -> None:
-        active = self._player.toggle_shuffle()
-        if active:
-            btn.add_css_class("active-toggle")
-        else:
-            btn.remove_css_class("active-toggle")
+        self._player.set_shuffle(btn.get_active())
 
-    def _on_repeat_clicked(self, btn: Gtk.Button) -> None:
-        mode = self._player.cycle_repeat()
-        if mode == RepeatMode.OFF:
-            btn.set_icon_name("media-playlist-repeat-symbolic")
-            btn.set_tooltip_text("Herhalen: Uit")
-            btn.remove_css_class("active-toggle")
-        elif mode == RepeatMode.ALL:
-            btn.set_icon_name("media-playlist-repeat-symbolic")
-            btn.set_tooltip_text("Herhalen: Wachtrij")
-            btn.add_css_class("active-toggle")
-        else:
-            btn.set_icon_name("media-playlist-repeat-song-symbolic")
-            btn.set_tooltip_text("Herhalen: Dit nummer")
-            btn.add_css_class("active-toggle")
+    def _on_repeat_clicked(self, _btn: Gtk.Button) -> None:
+        self._player.cycle_repeat()
 
     def _on_video_toggled(self, btn: Gtk.ToggleButton) -> None:
         self._player.set_video_mode(btn.get_active())
@@ -536,22 +612,34 @@ class LeftMiniPlayerSidebar(Gtk.Box):
     def _on_like_toggled(self, btn: Gtk.ToggleButton) -> None:
         track = self._player.current_track
         if not track:
+            self._set_like_state_silent(False)
             return
         if not self._ytm.is_authenticated:
-            self._on_notify("Log in met je profiel om nummers te liken op YouTube Music.")
-            btn.handler_block_by_func(self._on_like_toggled)
-            btn.set_active(False)
-            self._set_like_visual(False)
-            btn.handler_unblock_by_func(self._on_like_toggled)
+            self._on_notify("Log in met je YouTube-profiel om nummers te liken.")
+            self._set_like_state_silent(False)
             return
         liked = btn.get_active()
-        self._set_like_visual(liked)
+        self._set_like_state_silent(liked)
         rating = "LIKE" if liked else "INDIFFERENT"
         vid = track["videoId"]
-        threading.Thread(
-            target=lambda: self._ytm.rate_song(vid, rating), daemon=True
-        ).start()
-        self._on_notify("Toegevoegd aan Leuk gevonden!" if liked else "Like verwijderd.")
+
+        def _worker() -> None:
+            ok = self._ytm.rate_song(vid, rating)
+
+            def _finish() -> bool:
+                if ok:
+                    if vid == self._current_video_id:
+                        self._player.set_current_like_status(rating)
+                    self._on_notify("Toegevoegd aan Leuk gevonden!" if liked else "Like verwijderd.")
+                else:
+                    if vid == self._current_video_id:
+                        self._set_like_state_silent(not liked)
+                    self._on_notify("Kon like niet opslaan (mogelijk is je sessie verlopen).")
+                return False
+
+            GLib.idle_add(_finish)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _on_artist_clicked(self, *_args: Any) -> None:
         aid = ""
@@ -622,7 +710,7 @@ class LeftMiniPlayerSidebar(Gtk.Box):
                     return False
                 self._current_knowledge = k
                 if k.album_title and not self._album_btn.get_visible():
-                    self._album_btn.set_label(k.album_title)
+                    self._album_lbl.set_label(k.album_title)
                     self._album_btn.set_visible(True)
                 self._render_knowledge(k)
                 return False
@@ -634,7 +722,7 @@ class LeftMiniPlayerSidebar(Gtk.Box):
     def _render_knowledge(self, k: TrackKnowledge) -> None:
         self._clear_box(self._info_box)
 
-        # 1. Track Fact Card (pure GNOME symbolic icon tags — zero emojis!)
+        # 1. Track Fact Card
         t_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         t_card.add_css_class("glass-card-subtle")
         t_head = Gtk.Label(label="OVER DIT NUMMER", xalign=0.0)
@@ -900,9 +988,9 @@ class LeftMiniPlayerSidebar(Gtk.Box):
             new_lbl.add_css_class("lyric-line-active")
             if self._body_stack.get_visible_child_name() == "lyrics":
                 vadj = self._lyrics_scroll.get_vadjustment()
-                alloc = btn.get_allocation()
-                if alloc.y > 0 and vadj.get_page_size() > 0:
-                    target = max(0.0, alloc.y - vadj.get_page_size() * 0.35)
+                ok, pt = btn.compute_point(self._lyrics_box, Graphene.Point.zero())
+                if ok and pt.y >= 0 and vadj.get_page_size() > 0:
+                    target = max(0.0, pt.y - vadj.get_page_size() * 0.35)
                     vadj.set_value(min(target, max(0.0, vadj.get_upper() - vadj.get_page_size())))
 
     # --- Queue View ---
@@ -916,12 +1004,15 @@ class LeftMiniPlayerSidebar(Gtk.Box):
             lbl.set_margin_top(24)
             self._queue_box.append(lbl)
             return
+        cur_idx = self._player.current_index
         for i, tr in enumerate(q):
+            is_cur = i == cur_idx
             row = TrackRow(
                 tr,
                 self._image_cache,
                 on_play=lambda _t, idx=i: self._player.play_index(idx),
+                on_remove=(lambda idx=i: self._player.remove_from_queue(idx)) if not is_cur else None,
                 show_art=True,
-                is_active=(i == self._player.current_index),
+                is_active=is_cur,
             )
             self._queue_box.append(row)

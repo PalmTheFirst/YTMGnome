@@ -1,9 +1,13 @@
-"""Async HTTP image cache with disk persistence, Gdk.Texture conversion, and Gaussian blur backdrops."""
+"""Async HTTP image cache with thread-safe sessions, atomic disk persistence, and Gaussian blur backdrops."""
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import io
+import os
+import tempfile
+import threading
 from collections import OrderedDict
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -14,8 +18,6 @@ import requests
 from PIL import Image, ImageEnhance, ImageFilter
 
 gi.require_version("Gdk", "4.0")
-import contextlib
-
 from gi.repository import Gdk, GLib
 
 from ytmgnome.config import get_images_cache_dir
@@ -31,14 +33,40 @@ class ImageCache:
         self._pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="img")
         self._mem: OrderedDict[str, Gdk.Texture] = OrderedDict()
         self._blur_mem: OrderedDict[str, Gdk.Texture] = OrderedDict()
-        self._session = requests.Session()
-        self._session.headers.update(
-            {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"}
-        )
+        self._tls = threading.local()
+        self._closed = False
+
+    def shutdown(self) -> None:
+        self._closed = True
+        with contextlib.suppress(Exception):
+            self._pool.shutdown(wait=False, cancel_futures=True)
+
+    def _get_session(self) -> requests.Session:
+        sess: requests.Session | None = getattr(self._tls, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            sess.headers.update(
+                {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"}
+            )
+            self._tls.session = sess
+        return sess
 
     def _path_for(self, url: str) -> Path:
         h = hashlib.sha256(url.encode("utf-8")).hexdigest()[:32]
         return self._dir / f"{h}.img"
+
+    def _write_atomic(self, target: Path, data: bytes) -> None:
+        tmp_path: Path | None = None
+        try:
+            fd, tmp_name = tempfile.mkstemp(dir=self._dir, prefix=".tmp_", suffix=".img")
+            tmp_path = Path(tmp_name)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+            tmp_path.replace(target)
+        except Exception:
+            if tmp_path is not None:
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink()
 
     def fetch_bytes(self, url: str) -> bytes | None:
         if not url:
@@ -52,14 +80,19 @@ class ImageCache:
             except Exception:
                 pass
         try:
-            resp = self._session.get(url, timeout=10)
+            resp = self._get_session().get(url, timeout=10)
             if resp.ok and resp.content:
-                with contextlib.suppress(Exception):
-                    p.write_bytes(resp.content)
+                self._write_atomic(p, resp.content)
                 return resp.content
         except Exception:
             pass
         return None
+
+    def invalidate_disk(self, url: str) -> None:
+        p = self._path_for(url)
+        if p.exists():
+            with contextlib.suppress(OSError):
+                p.unlink()
 
     def get_local_path(self, url: str) -> Path | None:
         if not url:
@@ -87,7 +120,7 @@ class ImageCache:
         callback: Callable[[Gdk.Texture | None], None],
     ) -> None:
         """Load image URL asynchronously and invoke callback(texture) on GTK main thread."""
-        if not url:
+        if not url or self._closed:
             GLib.idle_add(callback, None)
             return
 
@@ -100,6 +133,9 @@ class ImageCache:
         def _worker() -> None:
             raw = self.fetch_bytes(url)
             tex = self._bytes_to_texture(raw) if raw else None
+            if raw and tex is None:
+                # Corrupt disk cache file — remove so future loads can recover
+                self.invalidate_disk(url)
 
             def _deliver() -> bool:
                 if tex is not None:
@@ -111,7 +147,8 @@ class ImageCache:
 
             GLib.idle_add(_deliver)
 
-        self._pool.submit(_worker)
+        with contextlib.suppress(RuntimeError):
+            self._pool.submit(_worker)
 
     def load_blurred_backdrop_async(
         self,
@@ -121,7 +158,7 @@ class ImageCache:
         brightness: float = 0.42,
     ) -> None:
         """Create a silky, richly saturated Gaussian-blurred backdrop texture for GNOME glass panels."""
-        if not url:
+        if not url or self._closed:
             GLib.idle_add(callback, None)
             return
 
@@ -147,6 +184,7 @@ class ImageCache:
                     img.save(buf, format="PNG")
                     tex = Gdk.Texture.new_from_bytes(GLib.Bytes.new(buf.getvalue()))
                 except Exception:
+                    self.invalidate_disk(url)
                     tex = None
 
             def _deliver() -> bool:
@@ -159,4 +197,5 @@ class ImageCache:
 
             GLib.idle_add(_deliver)
 
-        self._pool.submit(_worker)
+        with contextlib.suppress(RuntimeError):
+            self._pool.submit(_worker)

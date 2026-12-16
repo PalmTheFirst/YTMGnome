@@ -1,4 +1,4 @@
-"""Multi-source synced lyrics service (LRCLIB + YouTube Music timed lyrics + plain fallback)."""
+"""Multi-source synced lyrics service (LRCLIB + YouTube Music timed lyrics + deduplicated in-flight lookups)."""
 
 from __future__ import annotations
 
@@ -64,6 +64,10 @@ def _clean_title(title: str) -> str:
     return cleaned.strip()
 
 
+def _norm_words(text: str) -> set[str]:
+    return set(re.findall(r"[a-z0-9]{2,}", text.lower()))
+
+
 class LyricsService:
     """Fetches synced lyrics from LRCLIB first, falling back to YouTube Music timed/plain lyrics."""
 
@@ -71,6 +75,7 @@ class LyricsService:
         self._ytm = ytm
         self._lock = threading.Lock()
         self._cache: dict[str, LyricsResult] = {}
+        self._inflight: dict[str, threading.Event] = {}
 
     def get_lyrics(
         self,
@@ -80,29 +85,46 @@ class LyricsService:
         album: str = "",
         duration_sec: int = 0,
     ) -> LyricsResult:
+        # Deduplicate concurrent requests for the same track (Sidebar + StageView)
+        wait_event: threading.Event | None = None
         with self._lock:
             if video_id in self._cache:
                 return self._cache[video_id]
+            if video_id in self._inflight:
+                wait_event = self._inflight[video_id]
+            else:
+                self._inflight[video_id] = threading.Event()
 
-        # 1. Try LRCLIB exact / search (best synced LRC coverage)
-        result = self._fetch_lrclib(title, artist, album, duration_sec)
+        if wait_event is not None:
+            wait_event.wait(timeout=15.0)
+            with self._lock:
+                if video_id in self._cache:
+                    return self._cache[video_id]
+            return LyricsResult()
 
-        # 2. Try YouTube Music built-in lyrics (timed or plain) if not synced yet
-        if not result or not result.synced:
-            ytm_res = self._fetch_ytmusic_lyrics(video_id)
-            if ytm_res and (ytm_res.synced or not result):
-                result = ytm_res
+        try:
+            # 1. Try LRCLIB exact / search (best synced LRC coverage)
+            result = self._fetch_lrclib(title, artist, album, duration_sec)
 
-        if not result:
-            result = LyricsResult(
-                synced=False,
-                plain_text="",
-                source="",
-            )
+            # 2. Try YouTube Music built-in lyrics (timed or plain) if not synced yet
+            if not result or not result.synced:
+                ytm_res = self._fetch_ytmusic_lyrics(video_id)
+                if ytm_res and (ytm_res.synced or not result):
+                    result = ytm_res
 
-        with self._lock:
-            self._cache[video_id] = result
-        return result
+            if not result:
+                result = LyricsResult(synced=False, plain_text="", source="")
+
+            # Only cache positive results (or instrumental) so transient network failures can retry
+            if result.synced or result.plain_text or result.instrumental:
+                with self._lock:
+                    self._cache[video_id] = result
+            return result
+        finally:
+            with self._lock:
+                ev = self._inflight.pop(video_id, None)
+                if ev is not None:
+                    ev.set()
 
     def _fetch_lrclib(
         self, title: str, artist: str, album: str, duration_sec: int
@@ -134,7 +156,7 @@ class LyricsService:
         except Exception:
             pass
 
-        # 1b. Fuzzy search fallback
+        # 1b. Fuzzy search fallback with artist/title/duration verification
         try:
             q = f"{primary_artist} {clean_title}".strip()
             resp = requests.get(
@@ -146,15 +168,33 @@ class LyricsService:
             if resp.status_code == 200:
                 items = resp.json()
                 if isinstance(items, list) and items:
-                    synced_items = [i for i in items if i.get("syncedLyrics")]
-                    candidates = synced_items or items
-                    if duration_sec > 0:
-                        candidates.sort(
-                            key=lambda i: abs((i.get("duration") or 0) - duration_sec)
-                        )
-                    parsed = self._parse_lrclib_entry(candidates[0])
-                    if parsed:
-                        return parsed
+                    want_title_words = _norm_words(clean_title)
+                    want_artist_words = _norm_words(primary_artist)
+                    filtered: list[dict[str, Any]] = []
+                    for it in items:
+                        if not isinstance(it, dict):
+                            continue
+                        if duration_sec > 0 and it.get("duration"):
+                            if abs(float(it["duration"]) - duration_sec) > 20.0:
+                                continue
+                        cand_t = _norm_words(str(it.get("trackName") or ""))
+                        cand_a = _norm_words(str(it.get("artistName") or ""))
+                        if want_title_words and not (want_title_words & cand_t):
+                            continue
+                        if want_artist_words and cand_a and not (want_artist_words & cand_a):
+                            continue
+                        filtered.append(it)
+
+                    if filtered:
+                        synced_items = [i for i in filtered if i.get("syncedLyrics")]
+                        candidates = synced_items or filtered
+                        if duration_sec > 0:
+                            candidates.sort(
+                                key=lambda i: abs(float(i.get("duration") or 0) - duration_sec)
+                            )
+                        parsed = self._parse_lrclib_entry(candidates[0])
+                        if parsed:
+                            return parsed
         except Exception:
             pass
 

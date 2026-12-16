@@ -101,6 +101,7 @@ class DynamicThemeEngine:
         self._enabled = True
         self._current_palette = Palette()
         self._registered = False
+        self._gen = 0
 
     def register(self) -> None:
         if self._registered:
@@ -129,12 +130,16 @@ class DynamicThemeEngine:
     ) -> None:
         if not url or not self._enabled:
             return
+        self._gen += 1
+        gen = self._gen
 
         def _worker() -> None:
             raw = self._image_cache.fetch_bytes(url)
             pal = extract_palette_from_bytes(raw) if raw else Palette()
 
             def _apply() -> bool:
+                if gen != self._gen:
+                    return False
                 self._current_palette = pal
                 if self._enabled:
                     self.apply_palette(pal)
@@ -193,7 +198,8 @@ class DynamicThemeEngine:
             background-image: linear-gradient(135deg, rgb({min(255, r1 + 18)}, {min(255, g1 + 18)}, {min(255, b1 + 18)}), rgb({min(255, r2 + 18)}, {min(255, g2 + 18)}, {min(255, b2 + 18)}));
         }}
 
-        .lyric-line-active {{
+        .lyric-line-active,
+        .stage-lyric-active {{
             color: #ffffff;
             text-shadow: 0 0 18px rgba({r1}, {g1}, {b1}, 0.85);
         }}

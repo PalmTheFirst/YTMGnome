@@ -61,7 +61,10 @@ class SearchView(Gtk.ScrolledWindow):
         root.set_margin_end(24)
         self.set_child(root)
 
-        # Filter chips
+        # Horizontally scrollable filter chips
+        chip_scroll = Gtk.ScrolledWindow()
+        chip_scroll.set_policy(Gtk.PolicyType.EXTERNAL, Gtk.PolicyType.NEVER)
+        chip_scroll.set_propagate_natural_height(True)
         chip_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self._filter_btns: dict[str | None, Gtk.Button] = {}
         for fval, label in SEARCH_FILTERS:
@@ -72,11 +75,16 @@ class SearchView(Gtk.ScrolledWindow):
             btn.connect("clicked", lambda _b, fv=fval: self._set_filter(fv))
             chip_row.append(btn)
             self._filter_btns[fval] = btn
-        root.append(chip_row)
+        chip_scroll.set_child(chip_row)
+        root.append(chip_scroll)
 
         self._results_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
         root.append(self._results_box)
         self._show_placeholder()
+
+    @property
+    def current_query(self) -> str:
+        return self._query
 
     def _queue_track(self, track: dict[str, Any]) -> None:
         self._player.add_to_queue(track)
@@ -130,17 +138,42 @@ class SearchView(Gtk.ScrolledWindow):
         flt = self._filter
 
         def _worker() -> None:
-            results = self._ytm.search(q, filter_type=flt, limit=25)
+            try:
+                results = self._ytm.search(q, filter_type=flt, limit=25)
 
-            def _apply() -> bool:
-                if gen != self._search_gen:
+                def _apply() -> bool:
+                    if gen != self._search_gen:
+                        return False
+                    self._render_results(results)
                     return False
-                self._render_results(results)
-                return False
 
-            GLib.idle_add(_apply)
+                GLib.idle_add(_apply)
+            except Exception as exc:
+                err_msg = str(exc)
+
+                def _fail() -> bool:
+                    if gen != self._search_gen:
+                        return False
+                    self._render_error(err_msg)
+                    return False
+
+                GLib.idle_add(_fail)
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    def _render_error(self, msg: str) -> None:
+        self._clear_box(self._results_box)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, halign=Gtk.Align.CENTER)
+        box.set_margin_top(48)
+        lbl = Gtk.Label(label=f"Zoeken mislukt: {msg}", wrap=True)
+        lbl.add_css_class("card-subtitle")
+        retry = Gtk.Button(label="Opnieuw proberen")
+        retry.add_css_class("pill")
+        retry.set_halign(Gtk.Align.CENTER)
+        retry.connect("clicked", lambda *_: self.run_search(self._query))
+        box.append(lbl)
+        box.append(retry)
+        self._results_box.append(box)
 
     def _render_results(self, results: list[dict[str, Any]]) -> None:
         self._clear_box(self._results_box)
@@ -154,7 +187,8 @@ class SearchView(Gtk.ScrolledWindow):
         songs_and_videos = [
             r for r in results if r.get("videoId") and r.get("resultType") in ("song", "video", None)
         ]
-        other_cards = [r for r in results if r not in songs_and_videos]
+        song_ids = {id(r) for r in songs_and_videos}
+        other_cards = [r for r in results if id(r) not in song_ids]
 
         if songs_and_videos:
             sec = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
@@ -195,6 +229,8 @@ class SearchView(Gtk.ScrolledWindow):
             self._results_box.append(sec)
 
     def _play_result(self, track: dict[str, Any], is_video: bool) -> None:
-        if is_video and not self._player.video_mode:
-            self._player.set_video_mode(True)
-        self._player.play_track(track, start_radio=True)
+        self._player.play_track(
+            track,
+            start_radio=True,
+            force_video_mode=True if is_video else None,
+        )

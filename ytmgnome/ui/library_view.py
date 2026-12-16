@@ -27,7 +27,7 @@ class LibraryView(Gtk.Box):
         player: PlayerEngine,
         image_cache: ImageCache,
         on_activate_item: Callable[[dict[str, Any]], None],
-        on_open_profiles: Callable[[], None],
+        on_open_login: Callable[[], None],
         on_notify: Callable[[str], None],
     ) -> None:
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=0)
@@ -35,11 +35,12 @@ class LibraryView(Gtk.Box):
         self._player = player
         self._image_cache = image_cache
         self._on_activate_item = on_activate_item
-        self._on_open_profiles = on_open_profiles
+        self._on_open_login = on_open_login
         self._on_notify = on_notify
 
         self._active_section = "liked"
         self._loaded_profile_id = ""
+        self._load_gen = 0
         self.add_css_class("unified-content-pane")
 
         self._stack = Gtk.Stack()
@@ -52,13 +53,13 @@ class LibraryView(Gtk.Box):
         guest_page.set_icon_name("avatar-default-symbolic")
         guest_page.set_title("Log in op jouw YouTube Music profiel")
         guest_page.set_description(
-            "Koppel je Google-account of Brand Account om al je gelikete nummers, afspeellijsten, albums en luistergeschiedenis te laden — zonder telkens handmatig van profiel te wisselen."
+            "Koppel je Google-account of YouTube Brand Account via het aparte inlogscherm om al je gelikete nummers, afspeellijsten, albums en luistergeschiedenis te laden."
         )
-        login_btn = Gtk.Button(label="Profiel koppelen / kiezen")
+        login_btn = Gtk.Button(label="Inloggen met YouTube")
         login_btn.add_css_class("pill")
         login_btn.add_css_class("suggested-action")
         login_btn.set_halign(Gtk.Align.CENTER)
-        login_btn.connect("clicked", lambda *_: self._on_open_profiles())
+        login_btn.connect("clicked", lambda *_: self._on_open_login())
         guest_page.set_child(login_btn)
         self._stack.add_named(guest_page, "guest")
 
@@ -72,7 +73,10 @@ class LibraryView(Gtk.Box):
         auth_box.set_margin_start(24)
         auth_box.set_margin_end(24)
 
-        # Category filter chips
+        # Horizontally scrollable category filter chips
+        chip_scroll = Gtk.ScrolledWindow()
+        chip_scroll.set_policy(Gtk.PolicyType.EXTERNAL, Gtk.PolicyType.NEVER)
+        chip_scroll.set_propagate_natural_height(True)
         chip_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self._chip_buttons: dict[str, Gtk.Button] = {}
         for key, label in [
@@ -87,7 +91,8 @@ class LibraryView(Gtk.Box):
             b.connect("clicked", lambda _btn, k=key: self._select_section(k))
             chip_row.append(b)
             self._chip_buttons[key] = b
-        auth_box.append(chip_row)
+        chip_scroll.set_child(chip_row)
+        auth_box.append(chip_scroll)
 
         self._content_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
         auth_box.append(self._content_box)
@@ -107,6 +112,7 @@ class LibraryView(Gtk.Box):
 
     def refresh(self, force: bool = False) -> None:
         if not self._ytm.is_authenticated:
+            self._load_gen += 1
             self._stack.set_visible_child_name("guest")
             self._loaded_profile_id = ""
             return
@@ -117,6 +123,9 @@ class LibraryView(Gtk.Box):
 
     def _select_section(self, key: str) -> None:
         self._active_section = key
+        self._load_gen += 1
+        gen = self._load_gen
+
         for k, b in self._chip_buttons.items():
             if k == key:
                 b.add_css_class("mood-chip-active")
@@ -136,26 +145,28 @@ class LibraryView(Gtk.Box):
                 if key == "liked":
                     data = self._ytm.get_liked_songs(limit=60)
                     tracks = [normalize_track(t) for t in (data.get("tracks") or []) if t.get("videoId")]
-                    GLib.idle_add(self._render_tracks, "Leuk gevonden nummers", tracks)
+                    GLib.idle_add(self._render_tracks, gen, "Leuk gevonden nummers", tracks)
                 elif key == "history":
                     raw = self._ytm.get_history()
                     tracks = [normalize_track(t) for t in raw if t.get("videoId")]
-                    GLib.idle_add(self._render_tracks, "Recent afgespeeld", tracks)
+                    GLib.idle_add(self._render_tracks, gen, "Recent afgespeeld", tracks)
                 elif key == "playlists":
                     pls = self._ytm.get_library_playlists(limit=50)
-                    GLib.idle_add(self._render_grid, "Jouw afspeellijsten", pls)
+                    GLib.idle_add(self._render_grid, gen, "Jouw afspeellijsten", pls)
                 elif key == "albums":
                     albs = self._ytm.get_library_albums(limit=50)
-                    GLib.idle_add(self._render_grid, "Opgeslagen albums", albs)
+                    GLib.idle_add(self._render_grid, gen, "Opgeslagen albums", albs)
                 elif key == "subscriptions":
                     subs = self._ytm.get_library_subscriptions(limit=50)
-                    GLib.idle_add(self._render_grid, "Gevolgde artiesten", subs)
+                    GLib.idle_add(self._render_grid, gen, "Gevolgde artiesten", subs)
             except Exception as e:
-                GLib.idle_add(self._render_error, str(e))
+                GLib.idle_add(self._render_error, gen, str(e))
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _render_tracks(self, title: str, tracks: list[dict[str, Any]]) -> bool:
+    def _render_tracks(self, gen: int, title: str, tracks: list[dict[str, Any]]) -> bool:
+        if gen != self._load_gen:
+            return False
         self._clear_box(self._content_box)
         head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
         lbl = Gtk.Label(label=f"{title} ({len(tracks)})", xalign=0.0)
@@ -202,7 +213,9 @@ class LibraryView(Gtk.Box):
         self._content_box.append(card)
         return False
 
-    def _render_grid(self, title: str, items: list[dict[str, Any]]) -> bool:
+    def _render_grid(self, gen: int, title: str, items: list[dict[str, Any]]) -> bool:
+        if gen != self._load_gen:
+            return False
         self._clear_box(self._content_box)
         lbl = Gtk.Label(label=f"{title} ({len(items)})", xalign=0.0)
         lbl.add_css_class("section-heading")
@@ -225,12 +238,32 @@ class LibraryView(Gtk.Box):
         self._content_box.append(flow)
         return False
 
-    def _render_error(self, msg: str) -> bool:
+    def _render_error(self, gen: int, msg: str) -> bool:
+        if gen != self._load_gen:
+            return False
         self._clear_box(self._content_box)
+        err_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, halign=Gtk.Align.CENTER)
+        err_box.set_margin_top(40)
         lbl = Gtk.Label(
-            label=f"Kon bibliotheek niet laden (mogelijk is je sessie verlopen — koppel je profiel opnieuw): {msg}",
+            label=f"Kon bibliotheek niet laden (mogelijk is je sessie verlopen): {msg}",
             wrap=True,
+            justify=Gtk.Justification.CENTER,
         )
         lbl.add_css_class("card-subtitle")
-        self._content_box.append(lbl)
+        err_box.append(lbl)
+
+        btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10, halign=Gtk.Align.CENTER)
+        retry = Gtk.Button(label="Opnieuw proberen")
+        retry.add_css_class("pill")
+        retry.connect("clicked", lambda *_: self._select_section(self._active_section))
+        btns.append(retry)
+
+        relogin = Gtk.Button(label="Opnieuw inloggen")
+        relogin.add_css_class("pill")
+        relogin.add_css_class("suggested-action")
+        relogin.connect("clicked", lambda *_: self._on_open_login())
+        btns.append(relogin)
+
+        err_box.append(btns)
+        self._content_box.append(err_box)
         return False

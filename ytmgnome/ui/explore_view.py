@@ -64,8 +64,10 @@ class ExploreView(Gtk.ScrolledWindow):
         self._on_open_mood = on_open_mood
         self._on_notify = on_notify
 
-        self._country = "NL"
+        codes = {c for c, _ in COUNTRIES}
+        self._country = ytm.location if ytm.location in codes else "NL"
         self._loaded = False
+        self._load_gen = 0
         self._moods_cache: dict[str, list[dict[str, str]]] = {}
 
         self.add_css_class("unified-content-pane")
@@ -91,12 +93,18 @@ class ExploreView(Gtk.ScrolledWindow):
             box.remove(child)
             child = nxt
 
+    def reset_for_profile(self) -> None:
+        if self._loaded:
+            self.reload()
+
     def ensure_loaded(self) -> None:
         if not self._loaded:
             self.reload()
 
     def reload(self) -> None:
         self._loaded = True
+        self._load_gen += 1
+        gen = self._load_gen
         self._clear_box(self._root)
 
         sp = Gtk.Spinner()
@@ -109,18 +117,45 @@ class ExploreView(Gtk.ScrolledWindow):
         country = self._country
 
         def _worker() -> None:
-            explore = self._ytm.get_explore()
-            moods = self._ytm.get_mood_categories()
-            charts = self._ytm.get_charts(country=country)
+            try:
+                explore = self._ytm.get_explore()
+                moods = self._ytm.get_mood_categories()
+                charts = self._ytm.get_charts(country=country)
 
-            def _apply() -> bool:
-                self._moods_cache = moods
-                self._render(explore, moods, charts)
-                return False
+                def _apply() -> bool:
+                    if gen != self._load_gen:
+                        return False
+                    self._moods_cache = moods
+                    self._render(explore, moods, charts)
+                    return False
 
-            GLib.idle_add(_apply)
+                GLib.idle_add(_apply)
+            except Exception as exc:
+                err_msg = str(exc)
+
+                def _fail() -> bool:
+                    if gen != self._load_gen:
+                        return False
+                    self._render_error(err_msg)
+                    return False
+
+                GLib.idle_add(_fail)
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    def _render_error(self, msg: str) -> None:
+        self._clear_box(self._root)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, halign=Gtk.Align.CENTER)
+        box.set_margin_top(60)
+        lbl = Gtk.Label(label=f"Kon Ontdekken niet laden: {msg}", wrap=True)
+        lbl.add_css_class("card-subtitle")
+        retry = Gtk.Button(label="Opnieuw proberen")
+        retry.add_css_class("pill")
+        retry.set_halign(Gtk.Align.CENTER)
+        retry.connect("clicked", lambda *_: self.reload())
+        box.append(lbl)
+        box.append(retry)
+        self._root.append(box)
 
     def _render(
         self,

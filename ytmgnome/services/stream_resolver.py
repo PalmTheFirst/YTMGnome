@@ -1,13 +1,34 @@
-"""Stream extraction via yt-dlp with HD separate DASH video+audio and audio-only support."""
+"""Stream extraction via yt-dlp with HD separate DASH video+audio, cookie auth, and expiry-aware caching."""
 
 from __future__ import annotations
 
+import contextlib
+import os
+import tempfile
 import threading
 import time
-from dataclasses import dataclass
+import urllib.parse
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, cast
 
 import yt_dlp
+
+from ytmgnome.services.profiles import Profile
+
+
+def _parse_url_expiry(url: str) -> float | None:
+    """Parse YouTube CDN `expire=<unix_ts>` query parameter if present."""
+    if not url:
+        return None
+    try:
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+        exp = qs.get("expire")
+        if exp and exp[0].isdigit():
+            return float(int(exp[0]))
+    except Exception:
+        pass
+    return None
 
 
 @dataclass
@@ -21,6 +42,7 @@ class StreamInfo:
     resolution: str = ""
     duration_seconds: int = 0
     expires_at: float = 0.0
+    http_headers: dict[str, str] = field(default_factory=dict)
 
     @property
     def url(self) -> str:
@@ -30,15 +52,50 @@ class StreamInfo:
 class StreamResolver:
     """Resolves direct playable audio & HD video+audio stream URLs for YouTube / YT Music."""
 
-    CACHE_TTL = 3 * 3600  # 3 hours
+    CACHE_TTL = 2 * 3600  # 2 hours max (clamped to actual YouTube URL expiry)
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._cache: dict[tuple[str, bool, str], StreamInfo] = {}
+        self._cookie_file: Path | None = None
+
+    def set_profile(self, profile: Profile | None) -> None:
+        """Update optional cookiefile for authenticated yt-dlp stream extraction."""
+        with self._lock:
+            self._remove_cookie_file_unlocked()
+            self._cache.clear()
+            if profile and profile.is_authenticated and profile.auth_type == "browser":
+                netscape = profile.export_netscape_cookies()
+                if netscape:
+                    try:
+                        fd, tmp_name = tempfile.mkstemp(prefix="ytmgnome_ck_", suffix=".txt")
+                        os.chmod(tmp_name, 0o600)
+                        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                            fh.write(netscape)
+                        self._cookie_file = Path(tmp_name)
+                    except Exception:
+                        self._cookie_file = None
+
+    def _remove_cookie_file_unlocked(self) -> None:
+        if self._cookie_file is not None:
+            with contextlib.suppress(OSError):
+                self._cookie_file.unlink()
+            self._cookie_file = None
+
+    def shutdown(self) -> None:
+        with self._lock:
+            self._remove_cookie_file_unlocked()
+            self._cache.clear()
 
     def clear_cache(self) -> None:
         with self._lock:
             self._cache.clear()
+
+    def invalidate(self, video_id: str) -> None:
+        with self._lock:
+            keys = [k for k in self._cache if k[0] == video_id]
+            for k in keys:
+                self._cache.pop(k, None)
 
     def resolve(
         self,
@@ -53,22 +110,26 @@ class StreamResolver:
             cached = self._cache.get(cache_key)
             if cached and cached.expires_at > now:
                 return cached
+            cookie_path = str(self._cookie_file) if self._cookie_file and self._cookie_file.is_file() else None
 
         if want_video:
             fmt = (
-                f"bestvideo[height<={max_height}][protocol^=http][protocol!=m3u8_native]"
+                f"bestvideo[height<={max_height}][protocol=https]"
+                f"+bestaudio[protocol=https]"
+                f"/bestvideo[height<={max_height}][protocol^=http][protocol!=m3u8_native]"
                 f"+bestaudio[protocol^=http][protocol!=m3u8_native]"
-                f"/bestvideo[height<={max_height}]+bestaudio"
-                f"/best[height<={max_height}]"
+                f"/best[height<={max_height}][acodec!=none][vcodec!=none]"
+                f"/best[acodec!=none]"
                 f"/best"
             )
         else:
             fmt = (
-                "bestaudio[protocol^=http][protocol!=m3u8_native]"
+                "bestaudio[protocol=https]"
+                "/bestaudio[protocol^=http][protocol!=m3u8_native]"
                 "/bestaudio/best"
             )
 
-        ydl_opts: dict[str, Any] = {
+        base_opts: dict[str, Any] = {
             "format": fmt,
             "quiet": True,
             "no_warnings": True,
@@ -84,8 +145,19 @@ class StreamResolver:
             else f"https://music.youtube.com/watch?v={video_id}"
         )
 
-        with yt_dlp.YoutubeDL(cast(Any, ydl_opts)) as ydl:
-            info = ydl.extract_info(url_target, download=False) or {}
+        info: dict[str, Any] = {}
+        if cookie_path:
+            opts_auth = dict(base_opts)
+            opts_auth["cookiefile"] = cookie_path
+            try:
+                with yt_dlp.YoutubeDL(cast(Any, opts_auth)) as ydl:
+                    info = ydl.extract_info(url_target, download=False) or {}
+            except Exception:
+                info = {}
+
+        if not info:
+            with yt_dlp.YoutubeDL(cast(Any, base_opts)) as ydl:
+                info = ydl.extract_info(url_target, download=False) or {}
 
         audio_url = ""
         video_url = ""
@@ -93,6 +165,7 @@ class StreamResolver:
         vcodec = ""
         bitrate = 0
         height = 0
+        http_headers: dict[str, str] = {}
 
         raw_fmts = info.get("requested_formats")
         req_fmts = list(raw_fmts) if raw_fmts is not None else []
@@ -100,6 +173,8 @@ class StreamResolver:
             for f in req_fmts:
                 vc = str(f.get("vcodec") or "none")
                 ac = str(f.get("acodec") or "none")
+                if not http_headers and isinstance(f.get("http_headers"), dict):
+                    http_headers = {str(k): str(v) for k, v in f["http_headers"].items()}
                 if vc != "none" and not video_url:
                     video_url = str(f.get("url") or "")
                     vcodec = vc
@@ -112,12 +187,18 @@ class StreamResolver:
             single_url = str(info.get("url") or "")
             vc = str(info.get("vcodec") or "none")
             ac = str(info.get("acodec") or "none")
+            if isinstance(info.get("http_headers"), dict):
+                http_headers = {str(k): str(v) for k, v in info["http_headers"].items()}
             if vc != "none" and ac != "none":
                 video_url = single_url
                 audio_url = ""
                 vcodec = vc
                 acodec = ac
                 height = int(info.get("height") or 0)
+                bitrate = int(info.get("abr") or info.get("tbr") or 0)
+            elif vc != "none" and not want_video:
+                audio_url = single_url
+                acodec = ac
                 bitrate = int(info.get("abr") or info.get("tbr") or 0)
             elif vc != "none":
                 video_url = single_url
@@ -142,6 +223,13 @@ class StreamResolver:
         res = f"{height}p" if height and has_video else ("Audio" if not has_video else "")
         duration = int(info.get("duration") or 0)
 
+        # Compute expiry clamped to actual YouTube CDN URL expiration
+        expires_at = now + self.CACHE_TTL
+        for u in (audio_url, video_url):
+            exp = _parse_url_expiry(u)
+            if exp is not None:
+                expires_at = min(expires_at, max(now + 60.0, exp - 120.0))
+
         stream = StreamInfo(
             video_id=video_id,
             audio_url=audio_url,
@@ -151,7 +239,8 @@ class StreamResolver:
             bitrate_kbps=bitrate,
             resolution=res,
             duration_seconds=duration,
-            expires_at=now + self.CACHE_TTL,
+            expires_at=expires_at,
+            http_headers=http_headers,
         )
 
         with self._lock:

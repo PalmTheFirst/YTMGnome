@@ -1,7 +1,8 @@
-"""Adw.Application bootstrap for YTMGnome."""
+"""Adw.Application bootstrap for YTMGnome with dedicated startup Login Screen."""
 
 from __future__ import annotations
 
+import contextlib
 import sys
 from pathlib import Path
 
@@ -18,10 +19,11 @@ from ytmgnome.services.image_cache import ImageCache
 from ytmgnome.services.knowledge_service import KnowledgeService
 from ytmgnome.services.lyrics_service import LyricsService
 from ytmgnome.services.player import PlayerEngine
-from ytmgnome.services.profiles import ProfileManager
+from ytmgnome.services.profiles import Profile, ProfileManager, make_guest_profile
 from ytmgnome.services.stream_resolver import StreamResolver
 from ytmgnome.services.theme_engine import DynamicThemeEngine
 from ytmgnome.services.ytmusic_service import YTMusicService
+from ytmgnome.ui.login_window import LoginWindow
 from ytmgnome.ui.window import MainWindow
 
 
@@ -34,7 +36,14 @@ class YTMGnomeApplication(Adw.Application):
             flags=Gio.ApplicationFlags.DEFAULT_FLAGS,
         )
         self._window: MainWindow | None = None
+        self._login_win: LoginWindow | None = None
         self._mpris = None
+        self._player: PlayerEngine | None = None
+        self._resolver: StreamResolver | None = None
+        self._image_cache: ImageCache | None = None
+        self._settings: SettingsManager | None = None
+        self._profile_manager: ProfileManager | None = None
+        self._theme_engine: DynamicThemeEngine | None = None
 
     def do_startup(self) -> None:
         Adw.Application.do_startup(self)
@@ -60,43 +69,91 @@ class YTMGnomeApplication(Adw.Application):
         if self._window is not None:
             self._window.present()
             return
+        if self._login_win is not None:
+            self._login_win.present()
+            return
 
-        settings = SettingsManager()
-        profile_manager = ProfileManager(settings)
-        default_profile = profile_manager.get_default_profile()
+        self._settings = SettingsManager()
+        self._profile_manager = ProfileManager(self._settings)
+        self._image_cache = ImageCache()
+        self._theme_engine = DynamicThemeEngine(self._image_cache)
+        self._theme_engine.set_enabled(bool(self._settings.get("dynamic_theme", True)))
+        self._theme_engine.register()
+
+        default_profile = self._profile_manager.get_default_profile()
+        should_show_login = (
+            not self._profile_manager.has_authenticated_profiles()
+            and not bool(self._settings.get("skip_startup_login", False))
+        )
+
+        if should_show_login:
+            self._show_startup_login()
+        else:
+            self._launch_main_window(default_profile)
+
+    def _show_startup_login(self) -> None:
+        assert self._settings is not None
+        assert self._profile_manager is not None
+        assert self._image_cache is not None
+
+        def _on_logged_in(profile: Profile) -> None:
+            self._login_win = None
+            self._launch_main_window(profile)
+
+        def _on_guest() -> None:
+            self._login_win = None
+            assert self._settings is not None
+            self._settings.set("skip_startup_login", True)
+            self._launch_main_window(make_guest_profile())
+
+        self._login_win = LoginWindow(
+            settings=self._settings,
+            profile_manager=self._profile_manager,
+            image_cache=self._image_cache,
+            on_logged_in=_on_logged_in,
+            on_continue_guest=_on_guest,
+            application=self,
+            startup_mode=True,
+        )
+        self._login_win.present()
+
+    def _launch_main_window(self, active_profile: Profile) -> None:
+        assert self._settings is not None
+        assert self._profile_manager is not None
+        assert self._image_cache is not None
+        assert self._theme_engine is not None
 
         ytm = YTMusicService(
-            language=str(settings.get("language", "nl")),
-            location=str(settings.get("location", "NL")),
+            language=str(self._settings.get("language", "nl")),
+            location=str(self._settings.get("location", "NL")),
         )
-        ytm.set_profile(default_profile)
+        auth_ok = ytm.set_profile(active_profile)
 
-        resolver = StreamResolver()
-        player = PlayerEngine(
+        self._resolver = StreamResolver()
+        self._resolver.set_profile(active_profile if auth_ok else None)
+
+        self._player = PlayerEngine(
             ytm=ytm,
-            resolver=resolver,
-            initial_volume=float(settings.get("volume", 0.85)),
-            video_quality=str(settings.get("video_quality", "720")),
+            resolver=self._resolver,
+            initial_volume=float(self._settings.get("volume", 0.85)),
+            video_quality=str(self._settings.get("video_quality", "720")),
         )
-        player.set_autoplay_radio(bool(settings.get("autoplay_radio", True)))
+        self._player.set_autoplay_radio(bool(self._settings.get("autoplay_radio", True)))
 
-        image_cache = ImageCache()
         lyrics_service = LyricsService(ytm)
         knowledge_service = KnowledgeService(ytm)
-        theme_engine = DynamicThemeEngine(image_cache)
-        theme_engine.set_enabled(bool(settings.get("dynamic_theme", True)))
-        theme_engine.register()
 
         self._window = MainWindow(
             app=self,
-            settings=settings,
-            profile_manager=profile_manager,
+            settings=self._settings,
+            profile_manager=self._profile_manager,
             ytm=ytm,
-            player=player,
-            image_cache=image_cache,
+            resolver=self._resolver,
+            player=self._player,
+            image_cache=self._image_cache,
             lyrics_service=lyrics_service,
             knowledge_service=knowledge_service,
-            theme_engine=theme_engine,
+            theme_engine=self._theme_engine,
         )
 
         # Start native GNOME Shell MPRIS2 media integration
@@ -104,7 +161,7 @@ class YTMGnomeApplication(Adw.Application):
             from ytmgnome.services.mpris import MPRISService
 
             self._mpris = MPRISService(
-                player=player,
+                player=self._player,
                 raise_cb=lambda: self._window and self._window.present(),
                 quit_cb=self.quit,
             )
@@ -112,6 +169,25 @@ class YTMGnomeApplication(Adw.Application):
             self._mpris = None
 
         self._window.present()
+
+    def do_shutdown(self) -> None:
+        if self._mpris is not None:
+            with contextlib.suppress(Exception):
+                self._mpris.shutdown()
+            self._mpris = None
+        if self._player is not None:
+            with contextlib.suppress(Exception):
+                self._player.shutdown()
+            self._player = None
+        if self._resolver is not None:
+            with contextlib.suppress(Exception):
+                self._resolver.shutdown()
+            self._resolver = None
+        if self._image_cache is not None:
+            with contextlib.suppress(Exception):
+                self._image_cache.shutdown()
+            self._image_cache = None
+        Adw.Application.do_shutdown(self)
 
 
 def main(argv: list[str] | None = None) -> int:

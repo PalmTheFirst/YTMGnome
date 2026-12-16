@@ -249,6 +249,45 @@ paned > separator {
     box-shadow: 0 10px 22px rgba(0, 0, 0, 0.32);
 }
 
+button.mood-tile-0 { background-image: linear-gradient(135deg, rgba(98, 160, 234, 0.72), rgba(53, 132, 228, 0.38)); }
+button.mood-tile-1 { background-image: linear-gradient(135deg, rgba(145, 65, 172, 0.72), rgba(192, 97, 203, 0.38)); }
+button.mood-tile-2 { background-image: linear-gradient(135deg, rgba(46, 194, 126, 0.72), rgba(38, 162, 105, 0.38)); }
+button.mood-tile-3 { background-image: linear-gradient(135deg, rgba(230, 97, 0, 0.72), rgba(246, 211, 45, 0.38)); }
+button.mood-tile-4 { background-image: linear-gradient(135deg, rgba(224, 27, 36, 0.72), rgba(165, 29, 45, 0.42)); }
+button.mood-tile-5 { background-image: linear-gradient(135deg, rgba(51, 209, 122, 0.68), rgba(28, 113, 216, 0.44)); }
+button.mood-tile-6 { background-image: linear-gradient(135deg, rgba(245, 194, 17, 0.65), rgba(229, 165, 10, 0.38)); }
+button.mood-tile-7 { background-image: linear-gradient(135deg, rgba(129, 61, 156, 0.74), rgba(26, 95, 180, 0.48)); }
+
+/* Separate Native Login Screen */
+.login-hero-box {
+    padding: 8px 12px 4px 12px;
+}
+
+.login-icon-badge {
+    background-color: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 22px;
+    padding: 14px;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.30);
+}
+
+.oauth-code-display {
+    font-family: monospace;
+    font-size: 32px;
+    font-weight: 800;
+    letter-spacing: 4px;
+    color: #ffffff;
+    padding: 10px 20px;
+    border-radius: 14px;
+    background-color: rgba(0, 0, 0, 0.32);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+.login-error-card {
+    background-color: rgba(224, 27, 36, 0.16);
+    border-color: rgba(224, 27, 36, 0.45);
+}
+
 /* Synced Lyrics */
 .lyric-btn {
     background: transparent;

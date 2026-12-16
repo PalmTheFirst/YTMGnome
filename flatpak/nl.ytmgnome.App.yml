@@ -12,6 +12,15 @@ finish-args:
   - --socket=pulseaudio
   - --share=network
   - --own-name=org.mpris.MediaPlayer2.ytmgnome
+  - --talk-name=org.freedesktop.secrets
+  - --filesystem=~/.mozilla/firefox:ro
+  - --filesystem=~/.var/app/org.mozilla.firefox/.mozilla/firefox:ro
+  - --filesystem=~/.config/google-chrome:ro
+  - --filesystem=~/.var/app/com.google.Chrome/config/google-chrome:ro
+  - --filesystem=~/.config/chromium:ro
+  - --filesystem=~/.var/app/org.chromium.Chromium/config/chromium:ro
+  - --filesystem=~/.config/BraveSoftware/Brave-Browser:ro
+  - --filesystem=~/.var/app/com.brave.Browser/config/BraveSoftware/Brave-Browser:ro
 
 modules:
   - python3-deps.json

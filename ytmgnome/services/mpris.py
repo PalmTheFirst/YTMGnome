@@ -2,16 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
+import re
 from typing import Any, cast
 
 import gi
 
 gi.require_version("Gio", "2.0")
-import contextlib
-
 from gi.repository import Gio, GLib
 
-from ytmgnome.services.player import PlayerEngine
+from ytmgnome.services.player import PlayerEngine, RepeatMode
 
 MPRIS_OBJECT_PATH = "/org/mpris/MediaPlayer2"
 MPRIS_IFACE = "org.mpris.MediaPlayer2"
@@ -65,6 +65,22 @@ MPRIS_INTROSPECTION_XML = """
 """
 
 
+def _repeat_to_loop_status(repeat: str) -> str:
+    if repeat == RepeatMode.ONE:
+        return "Track"
+    if repeat == RepeatMode.ALL:
+        return "Playlist"
+    return "None"
+
+
+def _loop_status_to_repeat(status: str) -> str:
+    if status == "Track":
+        return RepeatMode.ONE
+    if status == "Playlist":
+        return RepeatMode.ALL
+    return RepeatMode.OFF
+
+
 class MPRISService:
     """Exposes YTMGnome controls & metadata to GNOME Shell via pure Gio.DBus."""
 
@@ -86,7 +102,21 @@ class MPRISService:
         )
 
         player.connect("track-changed", lambda *_: self._emit_changed(["Metadata", "PlaybackStatus"]))
+        player.connect("stream-info-changed", lambda *_: self._emit_changed(["Metadata"]))
         player.connect("state-changed", lambda *_: self._emit_changed(["PlaybackStatus"]))
+        player.connect("playback-options-changed", lambda *_: self._emit_changed(["Shuffle", "LoopStatus"]))
+        player.connect("volume-changed", lambda *_: self._emit_changed(["Volume"]))
+
+    def shutdown(self) -> None:
+        if self._conn is not None:
+            for rid in self._reg_ids:
+                with contextlib.suppress(Exception):
+                    self._conn.unregister_object(rid)
+            self._reg_ids.clear()
+        if self._owner_id:
+            with contextlib.suppress(Exception):
+                Gio.bus_unown_name(self._owner_id)
+            self._owner_id = 0
 
     def _on_bus_acquired(self, conn: Gio.DBusConnection, _name: str) -> None:
         self._conn = conn
@@ -109,25 +139,24 @@ class MPRISService:
         track = self._player.current_track
         if not track:
             return GLib.Variant("a{sv}", {})
-        vid = (track.get("videoId") or "none").replace("-", "_")
+        raw_vid = str(track.get("videoId") or "none")
+        vid = re.sub(r"[^A-Za-z0-9_]", "_", raw_vid) or "none"
         artists = [
-            a["name"]
+            str(a["name"])
             for a in (track.get("artists") or [{"name": track.get("artist_text", "")}])
-            if a.get("name")
+            if isinstance(a, dict) and a.get("name")
         ]
+        dur_sec = max(float(self._player.duration or 0.0), float(track.get("duration_seconds") or 0.0))
         meta: dict[str, GLib.Variant] = {
             "mpris:trackid": GLib.Variant("o", f"/nl/ytmgnome/track/{vid}"),
-            "xesam:title": GLib.Variant("s", track.get("title") or "Onbekend"),
+            "xesam:title": GLib.Variant("s", str(track.get("title") or "Onbekend")),
             "xesam:artist": GLib.Variant("as", artists or ["Onbekende artiest"]),
-            "xesam:album": GLib.Variant("s", track.get("album_name") or ""),
-            "mpris:length": GLib.Variant(
-                "x",
-                int(max(self._player.duration, track.get("duration_seconds", 0)) * 1_000_000),
-            ),
+            "xesam:album": GLib.Variant("s", str(track.get("album_name") or "")),
+            "mpris:length": GLib.Variant("x", int(dur_sec * 1_000_000)),
         }
         art = track.get("thumbnail_hd") or track.get("thumbnail")
         if art:
-            meta["mpris:artUrl"] = GLib.Variant("s", art)
+            meta["mpris:artUrl"] = GLib.Variant("s", str(art))
         return GLib.Variant("a{sv}", meta)
 
     def _emit_changed(self, keys: list[str]) -> None:
@@ -186,7 +215,7 @@ class MPRISService:
     def _get_player_prop(self, prop: str) -> GLib.Variant | None:
         mapping: dict[str, GLib.Variant] = {
             "PlaybackStatus": GLib.Variant("s", self._playback_status()),
-            "LoopStatus": GLib.Variant("s", "None"),
+            "LoopStatus": GLib.Variant("s", _repeat_to_loop_status(self._player.repeat)),
             "Rate": GLib.Variant("d", 1.0),
             "Shuffle": GLib.Variant("b", self._player.shuffle),
             "Metadata": self._metadata_variant(),
@@ -233,7 +262,15 @@ class MPRISService:
         prop: str,
         value: GLib.Variant,
     ) -> bool:
-        if iface == MPRIS_PLAYER_IFACE and prop == "Volume":
+        if iface != MPRIS_PLAYER_IFACE:
+            return False
+        if prop == "Volume":
             self._player.set_volume(float(value.unpack()))
+            return True
+        if prop == "Shuffle":
+            self._player.set_shuffle(bool(value.unpack()))
+            return True
+        if prop == "LoopStatus":
+            self._player.set_repeat(_loop_status_to_repeat(str(value.unpack())))
             return True
         return False

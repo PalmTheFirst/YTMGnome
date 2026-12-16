@@ -17,6 +17,7 @@ from ytmgnome.services.knowledge_service import KnowledgeService
 from ytmgnome.services.lyrics_service import LyricsService
 from ytmgnome.services.player import PlayerEngine
 from ytmgnome.services.profiles import Profile, ProfileManager
+from ytmgnome.services.stream_resolver import StreamResolver
 from ytmgnome.services.theme_engine import DynamicThemeEngine
 from ytmgnome.services.ytmusic_service import YTMusicService, normalize_track
 from ytmgnome.ui.detail_view import DetailPage
@@ -24,6 +25,7 @@ from ytmgnome.ui.explore_view import ExploreView
 from ytmgnome.ui.home_view import HomeView
 from ytmgnome.ui.left_sidebar import LeftMiniPlayerSidebar
 from ytmgnome.ui.library_view import LibraryView
+from ytmgnome.ui.login_window import LoginWindow
 from ytmgnome.ui.profile_dialog import ProfileManagerDialog
 from ytmgnome.ui.search_view import SearchView
 from ytmgnome.ui.stage_view import StageView
@@ -38,6 +40,7 @@ class MainWindow(Adw.ApplicationWindow):
         settings: SettingsManager,
         profile_manager: ProfileManager,
         ytm: YTMusicService,
+        resolver: StreamResolver,
         player: PlayerEngine,
         image_cache: ImageCache,
         lyrics_service: LyricsService,
@@ -45,9 +48,11 @@ class MainWindow(Adw.ApplicationWindow):
         theme_engine: DynamicThemeEngine,
     ) -> None:
         super().__init__(application=app, title=APP_NAME)
+        self._app = app
         self._settings = settings
         self._pm = profile_manager
         self._ytm = ytm
+        self._resolver = resolver
         self._player = player
         self._image_cache = image_cache
         self._lyrics_service = lyrics_service
@@ -55,6 +60,7 @@ class MainWindow(Adw.ApplicationWindow):
         self._theme_engine = theme_engine
         self._blur_enabled = bool(settings.get("enable_blur_effects", True))
         self._last_backdrop_url = ""
+        self._login_window: LoginWindow | None = None
 
         self.add_css_class("main-window")
         self.set_default_size(
@@ -115,17 +121,18 @@ class MainWindow(Adw.ApplicationWindow):
         self._search_btn.connect("toggled", self._on_search_toggled)
         header.pack_start(self._search_btn)
 
-        # Main ViewStack & ViewSwitcher centered across the entire window width (zero truncation!)
+        # Main ViewStack & ViewSwitcher centered across the entire window width
         self._view_stack = Adw.ViewStack()
         self._view_switcher = Adw.ViewSwitcher(
             stack=self._view_stack, policy=Adw.ViewSwitcherPolicy.WIDE
         )
         header.set_title_widget(self._view_switcher)
 
-        # App menu (Refresh, Preferences, Profiles)
+        # App menu (Refresh, Preferences, Login, Profiles)
         menu = Gio.Menu()
         menu.append("Vernieuwen", "win.refresh")
         menu.append("Voorkeuren", "win.preferences")
+        menu.append("Inlogscherm openen…", "win.login")
         menu.append("Profielen & Brand Accounts", "win.profiles")
         menu_btn = Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu)
         header.pack_end(menu_btn)
@@ -201,7 +208,7 @@ class MainWindow(Adw.ApplicationWindow):
             player=player,
             image_cache=image_cache,
             on_activate_item=self.activate_item,
-            on_open_profiles=self.open_profile_manager,
+            on_open_login=self.open_login_window,
             on_notify=self.notify,
         )
         self._stage_view = StageView(
@@ -217,7 +224,6 @@ class MainWindow(Adw.ApplicationWindow):
             on_notify=self.notify,
         )
 
-        # Verified Adwaita symbolic icons & crisp non-truncating titles
         self._view_stack.add_titled_with_icon(self._home_view, "home", "Home", "go-home-symbolic")
         self._view_stack.add_titled_with_icon(self._explore_view, "explore", "Ontdekken", "find-location-symbolic")
         self._view_stack.add_titled_with_icon(self._library_view, "library", "Bibliotheek", "folder-music-symbolic")
@@ -246,12 +252,16 @@ class MainWindow(Adw.ApplicationWindow):
         self._rebuild_profile_menu()
         self._home_view.reload()
 
+        if self._ytm.last_auth_error:
+            self.notify(f"Profielsessie aandacht vereist: {self._ytm.last_auth_error}")
+
     # --- Actions & Shortcuts ---
 
     def _register_actions(self) -> None:
         for name, cb in [
             ("refresh", lambda *_: self.refresh_current_view()),
             ("preferences", lambda *_: self.open_preferences()),
+            ("login", lambda *_: self.open_login_window()),
             ("profiles", lambda *_: self.open_profile_manager()),
         ]:
             act = Gio.SimpleAction.new(name, None)
@@ -273,7 +283,7 @@ class MainWindow(Adw.ApplicationWindow):
         ctrl = bool(state & Gdk.ModifierType.CONTROL_MASK)
         alt = bool(state & Gdk.ModifierType.ALT_MASK)
         focus = self.get_focus()
-        in_text = isinstance(focus, (Gtk.Text, Gtk.Entry, Gtk.SearchEntry, Gtk.TextView))
+        in_text = isinstance(focus, (Gtk.Editable, Gtk.Text, Gtk.TextView))
 
         if alt and keyval == Gdk.KEY_Left:
             vis = self._nav_view.get_visible_page()
@@ -324,9 +334,14 @@ class MainWindow(Adw.ApplicationWindow):
             return
         self._last_backdrop_url = url
         if self._blur_enabled:
+
+            def _apply(tex: Gdk.Texture | None) -> None:
+                if tex and url == self._last_backdrop_url:
+                    self._window_backdrop.set_paintable(tex)
+
             self._image_cache.load_blurred_backdrop_async(
                 url,
-                lambda tex: self._window_backdrop.set_paintable(tex) if tex else None,
+                _apply,
                 radius=34,
                 brightness=0.46,
             )
@@ -353,6 +368,8 @@ class MainWindow(Adw.ApplicationWindow):
             self._nav_view.pop_to_tag("root")
 
         name = stack.get_visible_child_name()
+        if name != "search" and self._search_bar.get_search_mode():
+            self._search_bar.set_search_mode(False)
         if name == "explore":
             self._explore_view.ensure_loaded()
         elif name == "library":
@@ -388,14 +405,17 @@ class MainWindow(Adw.ApplicationWindow):
         """Smartly route any clicked Home/Explore/Search/Library item."""
         if item.get("videoId"):
             tr = normalize_track(item)
-            if item.get("resultType") == "video" and not self._player.video_mode:
-                self._player.set_video_mode(True)
-            self._player.play_track(tr, start_radio=True)
+            is_vid = item.get("resultType") == "video"
+            self._player.play_track(
+                tr,
+                start_radio=True,
+                force_video_mode=True if is_vid else None,
+            )
             return
 
-        browse_id = item.get("browseId") or ""
-        playlist_id = item.get("playlistId") or ""
-        title = item.get("title") or item.get("artist") or "Details"
+        browse_id = str(item.get("browseId") or "")
+        playlist_id = str(item.get("playlistId") or "")
+        title = str(item.get("title") or item.get("artist") or "Details")
 
         if playlist_id:
             self.open_playlist(playlist_id, title)
@@ -403,6 +423,8 @@ class MainWindow(Adw.ApplicationWindow):
             self.open_album(browse_id, title)
         elif browse_id.startswith("VL"):
             self.open_playlist(browse_id[2:], title)
+        elif browse_id.startswith("MPLA"):
+            self.open_artist(browse_id[4:], title)
         elif browse_id:
             self.open_artist(browse_id, title)
 
@@ -414,6 +436,7 @@ class MainWindow(Adw.ApplicationWindow):
             image_cache=self._image_cache,
             on_activate_item=self.activate_item,
             on_notify=self.notify,
+            blur_enabled=self._blur_enabled,
         )
         self._nav_view.push(page)
         page.load_artist(channel_id)
@@ -426,6 +449,7 @@ class MainWindow(Adw.ApplicationWindow):
             image_cache=self._image_cache,
             on_activate_item=self.activate_item,
             on_notify=self.notify,
+            blur_enabled=self._blur_enabled,
         )
         self._nav_view.push(page)
         page.load_album(browse_id)
@@ -438,6 +462,7 @@ class MainWindow(Adw.ApplicationWindow):
             image_cache=self._image_cache,
             on_activate_item=self.activate_item,
             on_notify=self.notify,
+            blur_enabled=self._blur_enabled,
         )
         self._nav_view.push(page)
         page.load_playlist(playlist_id)
@@ -450,6 +475,7 @@ class MainWindow(Adw.ApplicationWindow):
             image_cache=self._image_cache,
             on_activate_item=self.activate_item,
             on_notify=self.notify,
+            blur_enabled=self._blur_enabled,
         )
         self._nav_view.push(page)
         page.load_mood(title, params)
@@ -458,18 +484,23 @@ class MainWindow(Adw.ApplicationWindow):
         name = self._view_stack.get_visible_child_name()
         if name == "home":
             self._home_view.reload()
+            self.notify("Startpagina vernieuwd")
         elif name == "explore":
             self._explore_view.reload()
+            self.notify("Ontdekken vernieuwd")
         elif name == "library":
             self._library_view.refresh(force=True)
-        self.notify("Pagina vernieuwd")
+            self.notify("Bibliotheek vernieuwd")
+        elif name == "search" and self._search_view.current_query:
+            self._search_view.run_search(self._search_view.current_query)
+            self.notify("Zoekresultaten vernieuwd")
 
-    # --- Profile Switcher & Brand Accounts ---
+    # --- Profile Switcher, Brand Accounts & Separate Native Login Window ---
 
     def _rebuild_profile_menu(self) -> None:
         active = self._ytm.profile
 
-        # Update HeaderBar pill button label (clean short label, never clipped)
+        # Update HeaderBar pill button label
         pill_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         ico = Gtk.Image.new_from_icon_name(
             "avatar-default-symbolic" if not active.is_guest else "system-users-symbolic"
@@ -486,7 +517,7 @@ class MainWindow(Adw.ApplicationWindow):
 
         # Build quick-switch popover
         pop_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        pop_box.set_size_request(270, -1)
+        pop_box.set_size_request(280, -1)
         pop_box.set_margin_top(8)
         pop_box.set_margin_bottom(8)
         pop_box.set_margin_start(8)
@@ -517,7 +548,11 @@ class MainWindow(Adw.ApplicationWindow):
             sub_txt = (
                 "Brand Account"
                 if prof.brand_account_id
-                else ("Gastmodus" if prof.is_guest else "Google-account")
+                else (
+                    "Gastmodus"
+                    if prof.is_guest
+                    else ("Google OAuth" if prof.auth_type == "oauth" else "YouTube Profiel")
+                )
             )
             sl = Gtk.Label(label=sub_txt, xalign=0.0)
             sl.add_css_class("card-subtitle")
@@ -534,6 +569,14 @@ class MainWindow(Adw.ApplicationWindow):
 
         pop_box.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
 
+        login_btn = Gtk.Button(label="Inloggen / Nieuw profiel toevoegen…")
+        login_btn.add_css_class("flat")
+        login_btn.connect(
+            "clicked",
+            lambda *_: (self._profile_popover.popdown(), self.open_login_window()),
+        )
+        pop_box.append(login_btn)
+
         manage_btn = Gtk.Button(label="Profielen & Brand Accounts beheren…")
         manage_btn.add_css_class("flat")
         manage_btn.connect(
@@ -545,19 +588,46 @@ class MainWindow(Adw.ApplicationWindow):
         self._profile_popover.set_child(pop_box)
 
     def switch_profile(self, profile: Profile) -> None:
-        self._ytm.set_profile(profile)
+        ok = self._ytm.set_profile(profile)
+        self._resolver.set_profile(profile if ok else None)
         self._rebuild_profile_menu()
         self._nav_view.pop_to_tag("root")
-        self._home_view.reload()
+        self._home_view.reload(reset_chips=True)
         self._library_view.refresh(force=True)
+        self._explore_view.reset_for_profile()
+        if not ok and self._ytm.last_auth_error:
+            self.notify(f"Profiel kon niet aanmelden: {self._ytm.last_auth_error}")
+
+    def open_login_window(self) -> None:
+        if self._login_window is not None:
+            self._login_window.present()
+            return
+
+        def _on_logged_in(prof: Profile) -> None:
+            self._login_window = None
+            self.switch_profile(prof)
+            self.notify(f"Ingelogd als \"{prof.name}\"!")
+
+        win = LoginWindow(
+            settings=self._settings,
+            profile_manager=self._pm,
+            image_cache=self._image_cache,
+            on_logged_in=_on_logged_in,
+            transient_for=self,
+            startup_mode=False,
+        )
+        win.connect("close-request", lambda *_: setattr(self, "_login_window", None) or False)
+        self._login_window = win
+        win.present()
 
     def open_profile_manager(self) -> None:
         dlg = ProfileManagerDialog(
-            parent_window=self,
             profile_manager=self._pm,
+            image_cache=self._image_cache,
             active_profile_id=self._ytm.profile.id,
             on_switch_profile=self.switch_profile,
             on_profiles_updated=self._rebuild_profile_menu,
+            on_open_login=self.open_login_window,
             on_notify=self.notify,
         )
         dlg.present(self)
@@ -640,7 +710,8 @@ class MainWindow(Adw.ApplicationWindow):
     def _on_close_request(self, *_args: Any) -> bool:
         self._settings.set("sidebar_width", self._paned.get_position())
         self._settings.set("volume", self._player.volume)
-        w, h = self.get_default_size()
+        w = self.get_width()
+        h = self.get_height()
         if w > 600 and h > 400:
             self._settings.set("window_width", w)
             self._settings.set("window_height", h)

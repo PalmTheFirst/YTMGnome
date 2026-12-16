@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import weakref
 from collections.abc import Callable
 from typing import Any
 
@@ -48,6 +49,7 @@ class DetailPage(Adw.NavigationPage):
         image_cache: ImageCache,
         on_activate_item: Callable[[dict[str, Any]], None],
         on_notify: Callable[[str], None],
+        blur_enabled: bool = True,
     ) -> None:
         super().__init__(title=title)
         self._ytm = ytm
@@ -55,8 +57,11 @@ class DetailPage(Adw.NavigationPage):
         self._image_cache = image_cache
         self._on_activate_item = on_activate_item
         self._on_notify = on_notify
+        self._blur_enabled = blur_enabled
+        self._closed = False
 
         self.add_css_class("unified-content-pane")
+        self.connect("destroy", lambda *_: setattr(self, "_closed", True))
 
         scroll = Gtk.ScrolledWindow()
         scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
@@ -113,10 +118,11 @@ class DetailPage(Adw.NavigationPage):
         bg_pic.set_can_shrink(True)
         overlay.set_child(bg_pic)
 
-        if cover_url:
+        if cover_url and self._blur_enabled:
+            bg_ref = weakref.ref(bg_pic)
             self._image_cache.load_blurred_backdrop_async(
                 cover_url,
-                lambda tex: bg_pic.set_paintable(tex) if tex else None,
+                lambda tex: (bg_ref().set_paintable(tex) if tex and bg_ref() is not None else None),
                 radius=26,
                 brightness=0.50,
             )
@@ -187,7 +193,7 @@ class DetailPage(Adw.NavigationPage):
         overlay.set_measure_overlay(content, True)
         return overlay
 
-    def _build_shelf(self, title: str, items: list[dict[str, Any]]) -> Gtk.Widget:
+    def _build_shelf(self, title: str, items: list[dict[str, Any]], wide: bool = False) -> Gtk.Widget:
         sec = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
 
         sc = Gtk.ScrolledWindow()
@@ -205,7 +211,7 @@ class DetailPage(Adw.NavigationPage):
         row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
         row.set_margin_bottom(6)
         for it in items[:16]:
-            row.append(MediaCard(it, self._image_cache, on_activate=self._on_activate_item))
+            row.append(MediaCard(it, self._image_cache, on_activate=self._on_activate_item, wide=wide))
         sc.set_child(row)
         sec.append(sc)
         return sec
@@ -223,6 +229,8 @@ class DetailPage(Adw.NavigationPage):
         threading.Thread(target=_worker, daemon=True).start()
 
     def _render_artist(self, art: dict[str, Any]) -> bool:
+        if self._closed:
+            return False
         self._clear()
         name = art.get("name") or self.get_title()
         self.set_title(name)
@@ -267,15 +275,15 @@ class DetailPage(Adw.NavigationPage):
                 )
             self._root.append(card)
 
-        for key, label in [
-            ("albums", "Albums"),
-            ("singles", "Singles & EP's"),
-            ("videos", "Videoclips"),
-            ("related", "Fans vinden dit ook leuk"),
+        for key, label, is_wide in [
+            ("albums", "Albums", False),
+            ("singles", "Singles & EP's", False),
+            ("videos", "Videoclips", True),
+            ("related", "Fans vinden dit ook leuk", False),
         ]:
             results = (art.get(key) or {}).get("results") or []
             if results:
-                self._root.append(self._build_shelf(label, results))
+                self._root.append(self._build_shelf(label, results, wide=is_wide))
         return False
 
     def load_album(self, browse_id: str) -> None:
@@ -289,6 +297,8 @@ class DetailPage(Adw.NavigationPage):
         threading.Thread(target=_worker, daemon=True).start()
 
     def _render_album(self, alb: dict[str, Any], browse_id: str) -> bool:
+        if self._closed:
+            return False
         self._clear()
         title = alb.get("title") or self.get_title()
         self.set_title(title)
@@ -323,20 +333,25 @@ class DetailPage(Adw.NavigationPage):
             )
         )
 
-        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        card.add_css_class("glass-card-subtle")
-        for idx, tr in enumerate(tracks, start=1):
-            card.append(
-                TrackRow(
-                    tr,
-                    self._image_cache,
-                    on_play=lambda _t, i=idx - 1, q=tracks: self._player.play_queue(q, i),
-                    on_queue=self._queue_track,
-                    index_num=idx,
-                    show_art=False,
+        if tracks:
+            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            card.add_css_class("glass-card-subtle")
+            for idx, tr in enumerate(tracks, start=1):
+                card.append(
+                    TrackRow(
+                        tr,
+                        self._image_cache,
+                        on_play=lambda _t, i=idx - 1, q=tracks: self._player.play_queue(q, i),
+                        on_queue=self._queue_track,
+                        index_num=idx,
+                        show_art=False,
+                    )
                 )
-            )
-        self._root.append(card)
+            self._root.append(card)
+        else:
+            empty = Gtk.Label(label="Geen afspeelbare nummers gevonden op dit album.")
+            empty.add_css_class("card-subtitle")
+            self._root.append(empty)
         return False
 
     def load_playlist(self, playlist_id: str) -> None:
@@ -350,6 +365,8 @@ class DetailPage(Adw.NavigationPage):
         threading.Thread(target=_worker, daemon=True).start()
 
     def _render_playlist(self, pl: dict[str, Any]) -> bool:
+        if self._closed:
+            return False
         self._clear()
         title = pl.get("title") or self.get_title()
         self.set_title(title)
@@ -372,19 +389,24 @@ class DetailPage(Adw.NavigationPage):
             )
         )
 
-        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        card.add_css_class("glass-card-subtle")
-        for idx, tr in enumerate(tracks, start=1):
-            card.append(
-                TrackRow(
-                    tr,
-                    self._image_cache,
-                    on_play=lambda _t, i=idx - 1, q=tracks: self._player.play_queue(q, i),
-                    on_queue=self._queue_track,
-                    index_num=idx,
+        if tracks:
+            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            card.add_css_class("glass-card-subtle")
+            for idx, tr in enumerate(tracks, start=1):
+                card.append(
+                    TrackRow(
+                        tr,
+                        self._image_cache,
+                        on_play=lambda _t, i=idx - 1, q=tracks: self._player.play_queue(q, i),
+                        on_queue=self._queue_track,
+                        index_num=idx,
+                    )
                 )
-            )
-        self._root.append(card)
+            self._root.append(card)
+        else:
+            empty = Gtk.Label(label="Geen afspeelbare nummers gevonden in deze afspeellijst.")
+            empty.add_css_class("card-subtitle")
+            self._root.append(empty)
         return False
 
     def load_mood(self, title: str, params: str) -> None:
@@ -400,10 +422,18 @@ class DetailPage(Adw.NavigationPage):
         threading.Thread(target=_worker, daemon=True).start()
 
     def _render_mood(self, title: str, playlists: list[dict[str, Any]]) -> bool:
+        if self._closed:
+            return False
         self._clear()
         h = Gtk.Label(label=title, xalign=0.0)
         h.add_css_class("title-1")
         self._root.append(h)
+
+        if not playlists:
+            empty = Gtk.Label(label="Geen afspeellijsten gevonden in deze categorie.")
+            empty.add_css_class("card-subtitle")
+            self._root.append(empty)
+            return False
 
         flow = Gtk.FlowBox()
         flow.set_selection_mode(Gtk.SelectionMode.NONE)
@@ -417,6 +447,8 @@ class DetailPage(Adw.NavigationPage):
         return False
 
     def _render_error(self, msg: str) -> bool:
+        if self._closed:
+            return False
         self._clear()
         lbl = Gtk.Label(label=msg, wrap=True)
         lbl.add_css_class("card-subtitle")

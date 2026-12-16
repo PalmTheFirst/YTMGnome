@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import weakref
 from collections.abc import Callable
 from typing import Any
 
@@ -23,6 +24,10 @@ def format_time(seconds: float) -> str:
     if h:
         return f"{h}:{m:02d}:{s:02d}"
     return f"{m}:{s:02d}"
+
+
+def _point_inside(widget: Gtk.Widget, x: float, y: float) -> bool:
+    return 0.0 <= x <= float(widget.get_width()) and 0.0 <= y <= float(widget.get_height())
 
 
 def make_icon_tag(icon_name: str, text: str) -> Gtk.Box:
@@ -101,10 +106,13 @@ def make_async_picture(
     overlay.set_measure_overlay(pic, False)
 
     if url:
+        pic_ref = weakref.ref(pic)
+
         def _on_tex(tex: Gdk.Texture | None) -> None:
-            if tex is not None:
-                pic.set_paintable(tex)
-                pic.set_visible(True)
+            target = pic_ref()
+            if tex is not None and target is not None:
+                target.set_paintable(tex)
+                target.set_visible(True)
 
         image_cache.load_async(url, _on_tex)
 
@@ -163,7 +171,11 @@ class QuickPickTile(Gtk.Box):
         self.append(q_btn)
 
         click = Gtk.GestureClick()
-        click.connect("released", lambda *_: on_play(self.track))
+        click.set_button(1)
+        click.connect(
+            "released",
+            lambda _g, _n, x, y: on_play(self.track) if _point_inside(self, x, y) else None,
+        )
         self.add_controller(click)
 
 
@@ -187,9 +199,10 @@ class MediaCard(Gtk.Box):
         height = 128 if wide else 160
         self.set_size_request(width + 20, -1)
 
+        bid = str(item.get("browseId") or "")
         is_artist = (
             item.get("resultType") == "artist"
-            or (bool(item.get("browseId")) and str(item.get("browseId", "")).startswith("UC"))
+            or bid.startswith(("UC", "MPLA"))
         ) and not item.get("videoId") and not item.get("playlistId")
 
         thumbs = item.get("thumbnails") or []
@@ -227,7 +240,11 @@ class MediaCard(Gtk.Box):
         self.append(text_box)
 
         click = Gtk.GestureClick()
-        click.connect("released", lambda *_: on_activate(self.item))
+        click.set_button(1)
+        click.connect(
+            "released",
+            lambda _g, _n, x, y: on_activate(self.item) if _point_inside(self, x, y) else None,
+        )
         self.add_controller(click)
 
 
@@ -261,12 +278,13 @@ class TrackRow(Gtk.Box):
         image_cache: ImageCache,
         on_play: Callable[[dict[str, Any]], None],
         on_queue: Callable[[dict[str, Any]], None] | None = None,
+        on_remove: Callable[[], None] | None = None,
         index_num: int | None = None,
         show_art: bool = True,
         is_active: bool = False,
     ) -> None:
         super().__init__(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
-        self.track = normalize_track(track) if "artist_text" not in track else track
+        self.track = normalize_track(track)
         self.add_css_class("track-row")
         if is_active:
             self.add_css_class("track-row-active")
@@ -318,21 +336,22 @@ class TrackRow(Gtk.Box):
             q_btn.connect("clicked", lambda *_: on_queue(self.track))
             self.append(q_btn)
 
+        if on_remove is not None:
+            rem_btn = Gtk.Button.new_from_icon_name("window-close-symbolic")
+            rem_btn.set_tooltip_text("Verwijderen uit wachtrij")
+            rem_btn.add_css_class("flat")
+            rem_btn.add_css_class("control-icon-btn")
+            rem_btn.set_valign(Gtk.Align.CENTER)
+            rem_btn.connect("clicked", lambda *_: on_remove())
+            self.append(rem_btn)
+
         click = Gtk.GestureClick()
-        click.connect("released", lambda *_: on_play(self.track))
+        click.set_button(1)
+        click.connect(
+            "released",
+            lambda _g, _n, x, y: on_play(self.track) if _point_inside(self, x, y) else None,
+        )
         self.add_controller(click)
-
-
-MOOD_GRADIENTS = [
-    ("rgba(98, 160, 234, 0.72)", "rgba(53, 132, 228, 0.38)"),
-    ("rgba(145, 65, 172, 0.72)", "rgba(192, 97, 203, 0.38)"),
-    ("rgba(46, 194, 126, 0.72)", "rgba(38, 162, 105, 0.38)"),
-    ("rgba(230, 97, 0, 0.72)", "rgba(246, 211, 45, 0.38)"),
-    ("rgba(224, 27, 36, 0.72)", "rgba(165, 29, 45, 0.42)"),
-    ("rgba(51, 209, 122, 0.68)", "rgba(28, 113, 216, 0.44)"),
-    ("rgba(245, 194, 17, 0.65)", "rgba(229, 165, 10, 0.38)"),
-    ("rgba(129, 61, 156, 0.74)", "rgba(26, 95, 180, 0.48)"),
-]
 
 
 def make_mood_gradient_tile(
@@ -343,6 +362,7 @@ def make_mood_gradient_tile(
     """Create a uniform-width GNOME gradient button tile for a Mood or Genre category."""
     btn = Gtk.Button()
     btn.add_css_class("mood-tile")
+    btn.add_css_class(f"mood-tile-{color_index % 8}")
     btn.set_size_request(150, 56)
     btn.set_cursor_from_name("pointer")
 
@@ -351,11 +371,5 @@ def make_mood_gradient_tile(
     lbl.set_max_width_chars(22)
     btn.set_child(lbl)
 
-    c1, c2 = MOOD_GRADIENTS[color_index % len(MOOD_GRADIENTS)]
-    prov = Gtk.CssProvider()
-    prov.load_from_string(
-        f"button.mood-tile {{ background-image: linear-gradient(135deg, {c1}, {c2}); }}"
-    )
-    btn.get_style_context().add_provider(prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 10)
     btn.connect("clicked", lambda *_: on_click())
     return btn

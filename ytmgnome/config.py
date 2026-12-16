@@ -44,6 +44,9 @@ def get_images_cache_dir() -> Path:
 
 DEFAULT_SETTINGS: dict[str, Any] = {
     "default_profile_id": "guest",
+    "skip_startup_login": False,
+    "oauth_client_id": "",
+    "oauth_client_secret": "",
     "language": "nl",
     "location": "NL",
     "volume": 0.85,

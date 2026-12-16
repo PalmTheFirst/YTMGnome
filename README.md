@@ -5,7 +5,7 @@ Een native **GNOME (GTK4 + Libadwaita)** YouTube Music desktop-applicatie met ge
 ## Waarom Python (en niet Rust)?
 
 - **YouTube Music ecosysteem**: Python biedt [`ytmusicapi`](https://ytmusicapi.readthedocs.io/) (inclusief volledige Brand Account / `X-Goog-PageId` ondersteuning, Home mood chips, Quick Picks, timed lyrics en bibliotheekbeheer) én [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) voor betrouwbare audio- en videostreams. Rust-alternatieven lopen achter op YouTube's frequente API-wijzigingen en roepen voor streams alsnog `yt-dlp` aan.
-- **Native GNOME snelheid**: Via PyGObject draaien alle zware onderdelen (GTK4 GPU-rendering, Libadwaita, GStreamer `playbin3` + `gtk4paintablesink` videodecodering, WebKitGTK 6.0) volledig in gecompileerde C/Rust-bibliotheken.
+- **Native GNOME snelheid**: Via PyGObject draaien alle zware onderdelen (GTK4 GPU-rendering, Libadwaita, GStreamer `uridecodebin` + `gtk4paintablesink` videodecodering) volledig in gecompileerde C/Rust-bibliotheken — zonder zware embedded browser of WebKit-webpagina's.
 
 ## Functies
 
@@ -20,9 +20,10 @@ Een native **GNOME (GTK4 + Libadwaita)** YouTube Music desktop-applicatie met ge
 - **GNOME Stijl met Blur & Gradiënten**:
   - Dynamische kleur-extractie uit de huidige albumhoes past accentkleuren en achtergrondgradiënten live aan.
   - Zachte Gaussian-blurred albumhoezen als achtergrond over het hele venster, detailpagina's en Lyrics/Video Stage.
-- **Profielen & Brand Accounts**:
-  - Ingebouwde **WebKitGTK 6.0** inlogdialoog waarmee je inlogt én direct je Brand Account / kanaal kunt kiezen.
-  - Automatische detectie van gekoppelde Brand Accounts (`X-Goog-PageId` / `DELEGATED_SESSION_ID`) + handmatige Header/cURL import.
+- **Apart Native GNOME Inlogscherm & Brand Accounts**:
+  - Eigen los **native GTK4/Libadwaita inlogscherm** (geen ingebouwde webpagina) bij het opstarten of via het profielmenu.
+  - **1-klik browserkoppeling** (leest veilig je bestaande sessie uit Chrome, Firefox, Chromium, Brave, Edge, Vivaldi, LibreWolf of Zen), **Google Apparaatcode (OAuth)** via je eigen browser, én slimme import voor `cookies.txt`, `browser.json`, `cURL`, `fetch()` en Request Headers.
+  - Live verificatie en directe selectie van al je gekoppelde **YouTube-profielen & Brand Accounts** (`X-Goog-PageId` / `onBehalfOfUser`).
   - Stel je gewenste Brand Account in als **★ Standaard profiel**, zodat YTMGnome direct met het juiste profiel opstart.
 - **MPRIS2 GNOME Integratie**: Mediabediening in de GNOME-bovenbalk, vergrendelscherm en mediatoetsen via native `Gio.DBus`.
 

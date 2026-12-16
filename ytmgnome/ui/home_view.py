@@ -86,8 +86,10 @@ class HomeView(Gtk.ScrolledWindow):
             box.remove(child)
             child = nxt
 
-    def reload(self, chip_params: str | None = None) -> None:
+    def reload(self, chip_params: str | None = None, reset_chips: bool = False) -> None:
         """Load or filter the YouTube Music Home page."""
+        if reset_chips:
+            self._chips_cache = []
         self._selected_chip_params = chip_params
         self._load_gen += 1
         gen = self._load_gen
@@ -119,7 +121,7 @@ class HomeView(Gtk.ScrolledWindow):
                 fallback_picks: list[dict[str, Any]] = []
                 if not has_song_shelf and not chip_params:
                     try:
-                        charts = self._ytm.get_charts(country="NL")
+                        charts = self._ytm.get_charts(country=self._ytm.location)
                         songs = (
                             _chart_items(charts.get("songs"))
                             or _chart_items(charts.get("videos"))
@@ -231,22 +233,25 @@ class HomeView(Gtk.ScrolledWindow):
             else:
                 other_sections.append(sec)
 
+        rendered = 0
         if quick_picks_section is not None:
-            self._content_box.append(
-                self._build_quick_picks_shelf(
-                    quick_picks_section.get("title") or "Snelle keuzes",
-                    quick_picks_section.get("contents") or [],
-                    subtitle="START EEN RADIO OP BASIS VAN EEN NUMMER",
-                )
+            shelf = self._build_quick_picks_shelf(
+                quick_picks_section.get("title") or "Snelle keuzes",
+                quick_picks_section.get("contents") or [],
+                subtitle="START EEN RADIO OP BASIS VAN EEN NUMMER",
             )
+            if shelf is not None:
+                self._content_box.append(shelf)
+                rendered += 1
         elif fallback_picks:
-            self._content_box.append(
-                self._build_quick_picks_shelf(
-                    "Snelle keuzes",
-                    fallback_picks,
-                    subtitle="POPULAIRE NUMMERS OM DIRECT TE STARTEN",
-                )
+            shelf = self._build_quick_picks_shelf(
+                "Snelle keuzes",
+                fallback_picks,
+                subtitle="POPULAIRE NUMMERS OM DIRECT TE STARTEN",
             )
+            if shelf is not None:
+                self._content_box.append(shelf)
+                rendered += 1
 
         for sec in other_sections:
             title = sec.get("title") or "Aanbevolen"
@@ -254,18 +259,43 @@ class HomeView(Gtk.ScrolledWindow):
             if not items:
                 continue
             if self._is_song_shelf(sec):
-                self._content_box.append(self._build_quick_picks_shelf(title, items))
+                shelf = self._build_quick_picks_shelf(title, items)
+                if shelf is not None:
+                    self._content_box.append(shelf)
+                    rendered += 1
             else:
                 wide = self._is_video_shelf(sec)
                 self._content_box.append(self._build_card_shelf(title, items, wide=wide))
+                rendered += 1
+
+        if rendered == 0:
+            empty_box = Gtk.Box(
+                orientation=Gtk.Orientation.VERTICAL,
+                spacing=12,
+                halign=Gtk.Align.CENTER,
+            )
+            empty_box.set_margin_top(60)
+            lbl = Gtk.Label(label="Geen aanbevelingen gevonden voor deze weergave.")
+            lbl.add_css_class("card-subtitle")
+            retry = Gtk.Button(label="Opnieuw laden")
+            retry.add_css_class("pill")
+            retry.set_halign(Gtk.Align.CENTER)
+            retry.connect("clicked", lambda *_: self.reload(None))
+            empty_box.append(lbl)
+            empty_box.append(retry)
+            self._content_box.append(empty_box)
 
     def _build_quick_picks_shelf(
         self,
         title: str,
         items: list[dict[str, Any]],
         subtitle: str = "",
-    ) -> Gtk.Widget:
+    ) -> Gtk.Widget | None:
         """Build the signature YouTube Music 4-row horizontal Quick Picks grid with scroll arrows."""
+        playable = [normalize_track(i) for i in items if isinstance(i, dict) and i.get("videoId")]
+        if not playable:
+            return None
+
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
 
         hscroll = Gtk.ScrolledWindow()
@@ -284,13 +314,11 @@ class HomeView(Gtk.ScrolledWindow):
         h_left.append(t_lbl)
         header.append(h_left)
 
-        playable = [normalize_track(i) for i in items if i.get("videoId")]
-        if playable:
-            play_all = Gtk.Button(label="Alles afspelen")
-            play_all.add_css_class("mini-pill-toggle")
-            play_all.set_valign(Gtk.Align.CENTER)
-            play_all.connect("clicked", lambda *_: self._player.play_queue(playable, 0))
-            header.append(play_all)
+        play_all = Gtk.Button(label="Alles afspelen")
+        play_all.add_css_class("mini-pill-toggle")
+        play_all.set_valign(Gtk.Align.CENTER)
+        play_all.connect("clicked", lambda *_: self._player.play_queue(playable, 0))
+        header.append(play_all)
 
         header.append(make_shelf_scroll_controls(hscroll, step=320.0))
         box.append(header)
