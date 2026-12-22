@@ -57,6 +57,7 @@ class StreamResolver:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._cache: dict[tuple[str, bool, str], StreamInfo] = {}
+        self._inflight: dict[tuple[str, bool, str], threading.Event] = {}
         self._cookie_file: Path | None = None
 
     def set_profile(self, profile: Profile | None) -> None:
@@ -97,19 +98,64 @@ class StreamResolver:
             for k in keys:
                 self._cache.pop(k, None)
 
+    def prefetch(self, video_id: str, want_video: bool = False, max_height: str = "720") -> None:
+        """Resolve in the background so the next track starts instantly."""
+        if not video_id:
+            return
+
+        def _run() -> None:
+            with contextlib.suppress(Exception):
+                self.resolve(video_id, want_video=want_video, max_height=max_height)
+
+        threading.Thread(target=_run, name="ytmg-prefetch", daemon=True).start()
+
     def resolve(
         self,
         video_id: str,
         want_video: bool = False,
         max_height: str = "720",
     ) -> StreamInfo:
-        """Resolve direct playable stream URL(s) suitable for GStreamer."""
+        """Resolve direct playable stream URL(s) suitable for GStreamer.
+
+        Concurrent requests for the same stream (e.g. a prefetch racing the actual play) share
+        a single yt-dlp extraction.
+        """
         cache_key = (video_id, want_video, max_height if want_video else "audio")
-        now = time.time()
         with self._lock:
             cached = self._cache.get(cache_key)
-            if cached and cached.expires_at > now:
+            if cached and cached.expires_at > time.time():
                 return cached
+            event = self._inflight.get(cache_key)
+            owner = event is None
+            if event is None:
+                event = threading.Event()
+                self._inflight[cache_key] = event
+
+        if not owner:
+            event.wait(timeout=45)
+            with self._lock:
+                cached = self._cache.get(cache_key)
+                if cached and cached.expires_at > time.time():
+                    return cached
+            # The other extraction failed: try ourselves.
+            return self._resolve_uncached(video_id, want_video, max_height, cache_key)
+
+        try:
+            return self._resolve_uncached(video_id, want_video, max_height, cache_key)
+        finally:
+            with self._lock:
+                self._inflight.pop(cache_key, None)
+            event.set()
+
+    def _resolve_uncached(
+        self,
+        video_id: str,
+        want_video: bool,
+        max_height: str,
+        cache_key: tuple[str, bool, str],
+    ) -> StreamInfo:
+        now = time.time()
+        with self._lock:
             cookie_path = str(self._cookie_file) if self._cookie_file and self._cookie_file.is_file() else None
 
         if want_video:
@@ -145,8 +191,21 @@ class StreamResolver:
             else f"https://music.youtube.com/watch?v={video_id}"
         )
 
+        # Anonymous extraction first: it is fast (~1 s) and works for virtually everything.
+        # With a cookiefile yt-dlp switches to player clients that need a JavaScript runtime
+        # for the signature challenge, which failed with "Requested format is not available"
+        # on every track and added 2-3 s before playback. Cookies are only a fallback now
+        # (age-restricted / account-only videos).
         info: dict[str, Any] = {}
-        if cookie_path:
+        first_error: Exception | None = None
+        try:
+            with yt_dlp.YoutubeDL(cast(Any, base_opts)) as ydl:
+                info = ydl.extract_info(url_target, download=False) or {}
+        except Exception as exc:
+            first_error = exc
+            info = {}
+
+        if not info and cookie_path:
             opts_auth = dict(base_opts)
             opts_auth["cookiefile"] = cookie_path
             try:
@@ -156,8 +215,9 @@ class StreamResolver:
                 info = {}
 
         if not info:
-            with yt_dlp.YoutubeDL(cast(Any, base_opts)) as ydl:
-                info = ydl.extract_info(url_target, download=False) or {}
+            if first_error is not None:
+                raise first_error
+            raise RuntimeError(f"Geen afspeelbare stream gevonden voor {video_id}")
 
         audio_url = ""
         video_url = ""

@@ -25,7 +25,12 @@ from typing import Any
 
 import requests
 
-from ytmgnome.config import SettingsManager, get_profiles_dir
+from ytmgnome.config import (
+    SettingsManager,
+    get_profiles_dir,
+    make_private,
+    write_private_atomic,
+)
 
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -39,11 +44,6 @@ YOUTUBE_OAUTH_SCOPE = "https://www.googleapis.com/auth/youtube"
 
 def is_running_in_flatpak() -> bool:
     return Path("/.flatpak-info").exists()
-
-
-def _chmod_private(path: Path) -> None:
-    with contextlib.suppress(OSError):
-        os.chmod(path, 0o600)
 
 
 def _extract_cookie_value(cookie: str, name: str) -> str | None:
@@ -912,6 +912,9 @@ class ProfileManager:
     def reload(self) -> None:
         self._profiles = {"guest": make_guest_profile()}
         for path in sorted(self._dir.glob("*.json")):
+            # Profiles hold cookies/tokens: tighten files written by older versions (0644)
+            # or refreshed by ytmusicapi itself.
+            make_private(path)
             if path.name.endswith(".oauth.json"):
                 continue
             try:
@@ -993,19 +996,13 @@ class ProfileManager:
         self._profiles[profile.id] = profile
 
         path = self._dir / f"{profile.id}.json"
-        path.write_text(
-            json.dumps(asdict(profile), indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
-        _chmod_private(path)
+        write_private_atomic(path, json.dumps(asdict(profile), indent=2, ensure_ascii=False))
 
         if profile.auth_type == "oauth" and profile.oauth_token:
             oauth_path = self.get_oauth_file_path(profile.id)
-            oauth_path.write_text(
-                json.dumps(profile.oauth_token, indent=2, ensure_ascii=False),
-                encoding="utf-8",
+            write_private_atomic(
+                oauth_path, json.dumps(profile.oauth_token, indent=2, ensure_ascii=False)
             )
-            _chmod_private(oauth_path)
 
         if make_default:
             self.set_default_profile(profile.id)

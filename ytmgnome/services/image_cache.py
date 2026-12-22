@@ -8,6 +8,7 @@ import io
 import os
 import tempfile
 import threading
+import time
 from collections import OrderedDict
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -27,14 +28,29 @@ class ImageCache:
     """Downloads, caches, and decodes images into Gdk.Texture on background threads."""
 
     MAX_MEM_ITEMS = 220
+    DISK_MAX_AGE = 30 * 24 * 3600
 
     def __init__(self) -> None:
         self._dir: Path = get_images_cache_dir()
         self._pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="img")
         self._mem: OrderedDict[str, Gdk.Texture] = OrderedDict()
         self._blur_mem: OrderedDict[str, Gdk.Texture] = OrderedDict()
+        # url -> callbacks waiting for an in-flight download (main thread only), so the same
+        # cover shown in several places is fetched and decoded once.
+        self._waiters: dict[str, list[Callable[[Gdk.Texture | None], None]]] = {}
         self._tls = threading.local()
         self._closed = False
+        with contextlib.suppress(RuntimeError):
+            self._pool.submit(self._prune_disk_cache)
+
+    def _prune_disk_cache(self) -> None:
+        """Drop cached images older than 30 days so the cache does not grow forever."""
+        cutoff = time.time() - self.DISK_MAX_AGE
+        with contextlib.suppress(OSError):
+            for entry in os.scandir(self._dir):
+                with contextlib.suppress(OSError):
+                    if entry.is_file() and entry.stat().st_mtime < cutoff:
+                        os.unlink(entry.path)
 
     def shutdown(self) -> None:
         self._closed = True
@@ -130,6 +146,12 @@ class ImageCache:
             GLib.idle_add(callback, tex)
             return
 
+        waiting = self._waiters.get(url)
+        if waiting is not None:
+            waiting.append(callback)
+            return
+        self._waiters[url] = [callback]
+
         def _worker() -> None:
             raw = self.fetch_bytes(url)
             tex = self._bytes_to_texture(raw) if raw else None
@@ -142,13 +164,21 @@ class ImageCache:
                     self._mem[url] = tex
                     if len(self._mem) > self.MAX_MEM_ITEMS:
                         self._mem.popitem(last=False)
-                callback(tex)
+                for cb in self._waiters.pop(url, []):
+                    try:
+                        cb(tex)
+                    except Exception:
+                        import traceback
+
+                        traceback.print_exc()
                 return False
 
             GLib.idle_add(_deliver)
 
-        with contextlib.suppress(RuntimeError):
+        try:
             self._pool.submit(_worker)
+        except RuntimeError:
+            self._waiters.pop(url, None)
 
     def load_blurred_backdrop_async(
         self,

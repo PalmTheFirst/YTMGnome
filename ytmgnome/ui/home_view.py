@@ -111,36 +111,67 @@ class HomeView(Gtk.ScrolledWindow):
         spinner_box.append(lbl)
         self._content_box.append(spinner_box)
 
+        def _deliver(
+            chips: list[dict[str, Any]],
+            sections: list[dict[str, Any]],
+            fallback_picks: list[dict[str, Any]],
+        ) -> bool:
+            if gen != self._load_gen:
+                return False
+            if chips:
+                self._chips_cache = chips
+            self._render_chips(self._chips_cache)
+            self._render_sections(sections, fallback_picks)
+            return False
+
+        def _append(sections: list[dict[str, Any]]) -> bool:
+            if gen == self._load_gen:
+                self._append_sections(sections)
+            return False
+
+        def _fallback_picks() -> list[dict[str, Any]]:
+            try:
+                charts = self._ytm.get_charts(country=self._ytm.location)
+                songs = (
+                    _chart_items(charts.get("songs"))
+                    or _chart_items(charts.get("videos"))
+                    or _chart_items(charts.get("trending"))
+                )
+                return songs[:20]
+            except Exception:
+                return []
+
         def _worker() -> None:
             try:
-                chips, sections = self._ytm.get_home_with_chips(
-                    chip_params=chip_params, limit=3
-                )
-
+                # Show the first page as soon as it arrives (~0.4 s) and stream the remaining
+                # shelves in afterwards, instead of waiting ~1.1 s for three sequential requests.
+                chips, sections, token = self._ytm.get_home_page(chip_params)
                 has_song_shelf = any(self._is_song_shelf(s) for s in sections)
-                fallback_picks: list[dict[str, Any]] = []
-                if not has_song_shelf and not chip_params:
+                delivered = any(s.get("contents") for s in sections) and (
+                    has_song_shelf or bool(chip_params)
+                )
+                if delivered:
+                    GLib.idle_add(_deliver, chips, sections, [])
+
+                pending = [] if delivered else list(sections)
+                pages_left = 2
+                while token and pages_left > 0 and gen == self._load_gen:
                     try:
-                        charts = self._ytm.get_charts(country=self._ytm.location)
-                        songs = (
-                            _chart_items(charts.get("songs"))
-                            or _chart_items(charts.get("videos"))
-                            or _chart_items(charts.get("trending"))
-                        )
-                        fallback_picks = songs[:20]
+                        more, token = self._ytm.get_home_continuation(token)
                     except Exception:
-                        pass
+                        break
+                    pages_left -= 1
+                    if not more:
+                        continue
+                    has_song_shelf = has_song_shelf or any(self._is_song_shelf(s) for s in more)
+                    if delivered:
+                        GLib.idle_add(_append, more)
+                    else:
+                        pending.extend(more)
 
-                def _deliver() -> bool:
-                    if gen != self._load_gen:
-                        return False
-                    if chips:
-                        self._chips_cache = chips
-                    self._render_chips(self._chips_cache)
-                    self._render_sections(sections, fallback_picks)
-                    return False
-
-                GLib.idle_add(_deliver)
+                if not delivered:
+                    fallback = [] if (has_song_shelf or chip_params) else _fallback_picks()
+                    GLib.idle_add(_deliver, chips, pending, fallback)
             except Exception as e:
                 err_msg = str(e)
 
@@ -284,6 +315,22 @@ class HomeView(Gtk.ScrolledWindow):
             empty_box.append(lbl)
             empty_box.append(retry)
             self._content_box.append(empty_box)
+
+    def _append_sections(self, sections: list[dict[str, Any]]) -> None:
+        """Append continuation shelves below the already rendered Home content."""
+        for sec in sections:
+            title = sec.get("title") or "Aanbevolen"
+            items = [i for i in (sec.get("contents") or []) if isinstance(i, dict)]
+            if not items:
+                continue
+            if self._is_song_shelf(sec):
+                shelf = self._build_quick_picks_shelf(title, items)
+                if shelf is not None:
+                    self._content_box.append(shelf)
+            else:
+                self._content_box.append(
+                    self._build_card_shelf(title, items, wide=self._is_video_shelf(sec))
+                )
 
     def _build_quick_picks_shelf(
         self,

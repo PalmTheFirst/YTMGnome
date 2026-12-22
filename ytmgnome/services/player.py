@@ -46,6 +46,7 @@ class PlayerEngine(GObject.GObject):
         "playback-options-changed": (GObject.SignalFlags.RUN_FIRST, None, ()),
         "volume-changed": (GObject.SignalFlags.RUN_FIRST, None, (float,)),
         "error-occurred": (GObject.SignalFlags.RUN_FIRST, None, (str,)),
+        "seeked": (GObject.SignalFlags.RUN_FIRST, None, (float,)),
     }
 
     def __init__(
@@ -77,8 +78,18 @@ class PlayerEngine(GObject.GObject):
         self._pending_seek: float | None = None
         self._deferred_seek_id: int = 0
         self._play_generation: int = 0
+        # Bumped only when the queue is replaced, so background radio results are not
+        # discarded by unrelated restarts (video toggle, stream retry) of the same track.
+        self._queue_generation: int = 0
+        # True while a stream URL is being resolved in the background (no sources yet).
+        self._loading: bool = False
+        # User intent: should playback start once the stream has been resolved?
+        self._want_play: bool = True
         self._retry_count: int = 0
         self._autoplay_radio: bool = True
+        # Pre-picked random successor so the shuffled "next" track can be prefetched too.
+        self._shuffle_next: int | None = None
+        self._prefetch_id: int = 0
 
         # Build ONE persistent GStreamer pipeline with permanent audio & video sink chains
         self._pipeline = Gst.Pipeline.new("ytmgnome-pipeline")
@@ -178,6 +189,9 @@ class PlayerEngine(GObject.GObject):
         if self._poll_id:
             GLib.source_remove(self._poll_id)
             self._poll_id = 0
+        if self._prefetch_id:
+            GLib.source_remove(self._prefetch_id)
+            self._prefetch_id = 0
         self._cancel_deferred_seek()
         self._clear_sources()
         with contextlib.suppress(Exception):
@@ -260,7 +274,7 @@ class PlayerEngine(GObject.GObject):
         self._pipeline.add(src)
         self._active_sources.append(src)
 
-    def _load_stream_into_pipeline(self, stream: StreamInfo) -> None:
+    def _load_stream_into_pipeline(self, stream: StreamInfo, play: bool = True) -> None:
         self._clear_sources()
         need_video = bool(stream.video_url and self._video_sink is not None)
         self._ensure_video_chain(need_video)
@@ -277,7 +291,7 @@ class PlayerEngine(GObject.GObject):
             # Pure audio stream
             self._attach_decodebin(stream.audio_url or stream.video_url, "audio", headers)
 
-        self._pipeline.set_state(Gst.State.PLAYING)
+        self._pipeline.set_state(Gst.State.PLAYING if play else Gst.State.PAUSED)
 
     # --- Queue & Playback Controls ---
 
@@ -295,6 +309,7 @@ class PlayerEngine(GObject.GObject):
             self.emit("video-mode-changed", force_video_mode)
 
         self._queue = [norm]
+        self._queue_generation += 1
         self._current_index = 0
         self._retry_count = 0
         self.emit("queue-changed")
@@ -302,7 +317,7 @@ class PlayerEngine(GObject.GObject):
 
         if start_radio and self._autoplay_radio:
             vid = norm["videoId"]
-            gen = self._play_generation
+            gen = self._queue_generation
             threading.Thread(
                 target=self._populate_radio_bg, args=(vid, gen), daemon=True
             ).start()
@@ -325,6 +340,7 @@ class PlayerEngine(GObject.GObject):
             clean.insert(0, picked)
             start_index = 0
         self._queue = clean
+        self._queue_generation += 1
         self._current_index = max(0, min(start_index, len(clean) - 1))
         self._retry_count = 0
         self.emit("queue-changed")
@@ -400,22 +416,83 @@ class PlayerEngine(GObject.GObject):
 
                 def _append() -> bool:
                     if (
-                        gen == self._play_generation
+                        gen == self._queue_generation
                         and self._queue
                         and self._queue[0].get("videoId") == seed_video_id
                     ):
+                        was_last = self._current_index >= len(self._queue) - 1
                         existing_ids = {t.get("videoId") for t in self._queue}
                         for e in extras:
                             if e["videoId"] not in existing_ids:
                                 self._queue.append(e)
                         self.emit("queue-changed")
+                        if was_last and not self._loading:
+                            self._schedule_prefetch(1500)
                     return False
 
                 GLib.idle_add(_append)
         except Exception:
             pass
 
-    def _start_current(self, seek_to: float = 0.0, force_video_search: bool = False) -> None:
+    @staticmethod
+    def _needs_music_video_search(track: dict[str, Any], want_video: bool, force: bool) -> bool:
+        # Only search for an Official Music Video when the track is audio-only (ATV / song),
+        # never overwrite a track that is already a real music video!
+        vtype = track.get("videoType", "")
+        is_already_video = track.get("resultType", "") == "video" or vtype in (
+            "MUSIC_VIDEO_TYPE_OMV",
+            "MUSIC_VIDEO_TYPE_UGC",
+            "MUSIC_VIDEO_TYPE_OFFICIAL_SOURCE_MUSIC",
+        )
+        return want_video and not is_already_video and (force or vtype == "MUSIC_VIDEO_TYPE_ATV")
+
+    def _peek_next_index(self) -> int | None:
+        n = len(self._queue)
+        if n == 0 or self._repeat == RepeatMode.ONE:
+            return None
+        if self._shuffle and n > 1:
+            nxt = self._shuffle_next
+            if nxt is None or not (0 <= nxt < n) or nxt == self._current_index:
+                nxt = random.choice([i for i in range(n) if i != self._current_index])
+                self._shuffle_next = nxt
+            return nxt
+        if self._current_index + 1 < n:
+            return self._current_index + 1
+        if self._repeat == RepeatMode.ALL:
+            return 0
+        return None
+
+    def _schedule_prefetch(self, delay_ms: int = 4000) -> None:
+        """Resolve the upcoming track's stream a few seconds into playback."""
+        if self._prefetch_id:
+            GLib.source_remove(self._prefetch_id)
+            self._prefetch_id = 0
+        gen = self._play_generation
+
+        def _run() -> bool:
+            self._prefetch_id = 0
+            if gen == self._play_generation:
+                self._prefetch_next()
+            return False
+
+        self._prefetch_id = GLib.timeout_add(delay_ms, _run)
+
+    def _prefetch_next(self) -> None:
+        idx = self._peek_next_index()
+        if idx is None or idx == self._current_index:
+            return
+        track = self._queue[idx]
+        vid = str(track.get("videoId") or "")
+        if not vid or self._needs_music_video_search(track, self._video_mode, False):
+            return
+        self._resolver.prefetch(vid, want_video=self._video_mode, max_height=self._video_quality)
+
+    def _start_current(
+        self,
+        seek_to: float = 0.0,
+        force_video_search: bool = False,
+        autoplay: bool = True,
+    ) -> None:
         if not (0 <= self._current_index < len(self._queue)):
             return
         track = self._queue[self._current_index]
@@ -428,27 +505,19 @@ class PlayerEngine(GObject.GObject):
         gen = self._play_generation
 
         self._clear_sources()
+        self._loading = True
+        self._want_play = autoplay
+        self._is_playing = autoplay
         self._set_buffering(True)
         self.emit("track-changed")
+        self.emit("state-changed", autoplay)
         self.emit("position-updated", self._position, self._duration)
 
         want_video = self._video_mode
         vid = track["videoId"]
         title = track.get("title", "")
         artist = track.get("artist_text", "")
-        vtype = track.get("videoType", "")
-        rtype = track.get("resultType", "")
-
-        # Only search for an Official Music Video when the track is audio-only (ATV / song),
-        # never overwrite a track that is already a real music video!
-        is_already_video = rtype == "video" or vtype in (
-            "MUSIC_VIDEO_TYPE_OMV",
-            "MUSIC_VIDEO_TYPE_UGC",
-            "MUSIC_VIDEO_TYPE_OFFICIAL_SOURCE_MUSIC",
-        )
-        should_find_mv = want_video and not is_already_video and (
-            force_video_search or vtype == "MUSIC_VIDEO_TYPE_ATV"
-        )
+        should_find_mv = self._needs_music_video_search(track, want_video, force_video_search)
 
         def _worker() -> None:
             try:
@@ -471,11 +540,14 @@ class PlayerEngine(GObject.GObject):
                     self._active_video_id = target_vid
                     if stream.duration_seconds > 0:
                         self._duration = float(stream.duration_seconds)
-                    self._load_stream_into_pipeline(stream)
-                    self._is_playing = True
+                    self._loading = False
+                    # Respect a pause/play the user issued while the stream was resolving
+                    self._load_stream_into_pipeline(stream, play=self._want_play)
+                    self._is_playing = self._want_play
                     self._set_buffering(False)
                     self.emit("stream-info-changed")
-                    self.emit("state-changed", True)
+                    self.emit("state-changed", self._is_playing)
+                    self._schedule_prefetch()
                     return False
 
                 GLib.idle_add(_apply_stream)
@@ -485,6 +557,7 @@ class PlayerEngine(GObject.GObject):
                 def _fail() -> bool:
                     if gen != self._play_generation:
                         return False
+                    self._loading = False
                     self._set_buffering(False)
                     self._is_playing = False
                     self.emit("state-changed", False)
@@ -506,23 +579,38 @@ class PlayerEngine(GObject.GObject):
     def play(self) -> None:
         if not self._current_track:
             return
+        if self._loading:
+            # Stream is still resolving: just record the intent instead of restarting it
+            self._want_play = True
+            self._is_playing = True
+            self.emit("state-changed", True)
+            return
         if not self._active_sources:
             self._start_current(seek_to=self._position if not self._at_eos else 0.0)
             return
         if self._at_eos:
             self._at_eos = False
             self.seek(0.0)
+        self._want_play = True
         self._pipeline.set_state(Gst.State.PLAYING)
         self._is_playing = True
         self.emit("state-changed", True)
 
     def pause(self) -> None:
-        self._pipeline.set_state(Gst.State.PAUSED)
+        self._want_play = False
+        if self._active_sources:
+            self._pipeline.set_state(Gst.State.PAUSED)
         self._is_playing = False
         self.emit("state-changed", False)
 
     def stop(self) -> None:
+        # Invalidate any in-flight stream resolution so it cannot start playback afterwards
+        self._play_generation += 1
+        self._loading = False
+        self._want_play = False
+        self._pending_seek = None
         self._clear_sources()
+        self._set_buffering(False)
         self._is_playing = False
         self._position = 0.0
         self.emit("state-changed", False)
@@ -537,8 +625,13 @@ class PlayerEngine(GObject.GObject):
             self.play()
             return
         if self._shuffle and len(self._queue) > 1:
-            choices = [i for i in range(len(self._queue)) if i != self._current_index]
-            self._current_index = random.choice(choices)
+            nxt = self._peek_next_index()
+            self._shuffle_next = None
+            self._current_index = (
+                nxt
+                if nxt is not None
+                else random.choice([i for i in range(len(self._queue)) if i != self._current_index])
+            )
             self._retry_count = 0
             self.emit("queue-changed")
             self._start_current(0.0)
@@ -583,8 +676,10 @@ class PlayerEngine(GObject.GObject):
         )
         if ok:
             self._at_eos = False
+            self._pending_seek = None
             self._position = target
             self.emit("position-updated", self._position, self._duration)
+            self.emit("seeked", self._position)
 
     def set_volume(self, value: float) -> None:
         clamped = max(0.0, min(1.0, float(value)))
@@ -622,7 +717,10 @@ class PlayerEngine(GObject.GObject):
         if self._current_track:
             pos = self._position
             self._retry_count = 0
-            self._start_current(seek_to=pos, force_video_search=enabled)
+            # Keep the current paused/playing state when switching between audio and video
+            self._start_current(
+                seek_to=pos, force_video_search=enabled, autoplay=self._is_playing
+            )
 
     def toggle_video_mode(self) -> bool:
         self.set_video_mode(not self._video_mode)
@@ -649,7 +747,7 @@ class PlayerEngine(GObject.GObject):
                 vid = self._current_track.get("videoId")
                 if vid:
                     self._resolver.invalidate(vid)
-                self._start_current(seek_to=self._position)
+                self._start_current(seek_to=self._position, autoplay=self._is_playing)
                 return
 
             self._is_playing = False
@@ -658,7 +756,9 @@ class PlayerEngine(GObject.GObject):
             self.emit("error-occurred", f"GStreamer fout: {err.message}")
         elif t == Gst.MessageType.STATE_CHANGED and msg.src == self._pipeline:
             _old, new, _pending = msg.parse_state_changed()
-            if new == Gst.State.PLAYING and self._pending_seek is not None:
+            # Apply the pending resume-seek as soon as the pipeline has prerolled
+            # (PAUSED when the stream was loaded paused, PLAYING otherwise).
+            if new in (Gst.State.PAUSED, Gst.State.PLAYING) and self._pending_seek is not None:
                 target = self._pending_seek
                 self._pending_seek = None
                 gen = self._play_generation
@@ -677,7 +777,7 @@ class PlayerEngine(GObject.GObject):
         return False
 
     def _poll_position(self) -> bool:
-        if self._is_playing and self._current_track:
+        if self._is_playing and self._current_track and not self._loading:
             ok_p, pos_ns = self._pipeline.query_position(Gst.Format.TIME)
             ok_d, dur_ns = self._pipeline.query_duration(Gst.Format.TIME)
             if ok_p and pos_ns >= 0:

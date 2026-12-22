@@ -5,14 +5,23 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import tempfile
 from pathlib import Path
 from typing import Any
+
+
+def make_private(path: Path, mode: int = 0o600) -> None:
+    """Drop group/other permission bits (files/dirs created by older versions were 0644/0755)."""
+    with contextlib.suppress(OSError):
+        if path.stat().st_mode & 0o077:
+            path.chmod(mode)
 
 
 def get_config_dir() -> Path:
     base = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
     d = base / "ytmgnome"
-    d.mkdir(parents=True, exist_ok=True)
+    d.mkdir(mode=0o700, parents=True, exist_ok=True)
+    make_private(d, 0o700)  # holds session cookies and OAuth secrets
     return d
 
 
@@ -32,7 +41,8 @@ def get_data_dir() -> Path:
 
 def get_profiles_dir() -> Path:
     d = get_config_dir() / "profiles"
-    d.mkdir(parents=True, exist_ok=True)
+    d.mkdir(mode=0o700, parents=True, exist_ok=True)
+    make_private(d, 0o700)
     return d
 
 
@@ -40,6 +50,27 @@ def get_images_cache_dir() -> Path:
     d = get_cache_dir() / "images"
     d.mkdir(parents=True, exist_ok=True)
     return d
+
+
+def write_private_atomic(path: Path, text: str) -> None:
+    """Atomically write text to path with 0600 permissions from the very first byte.
+
+    Used for files holding secrets (session cookies, OAuth tokens/client secrets), so they
+    are never briefly world-readable and never left half-written after a crash.
+    """
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        tmp_path.replace(path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink()
+        raise
 
 
 DEFAULT_SETTINGS: dict[str, Any] = {
@@ -71,6 +102,7 @@ class SettingsManager:
 
     def load(self) -> None:
         if self._path.exists():
+            make_private(self._path)
             try:
                 loaded = json.loads(self._path.read_text(encoding="utf-8"))
                 if isinstance(loaded, dict):
@@ -79,10 +111,11 @@ class SettingsManager:
                 pass
 
     def save(self) -> None:
+        # settings.json may contain the OAuth client secret -> keep it private
         with contextlib.suppress(Exception):
-            self._path.write_text(
+            write_private_atomic(
+                self._path,
                 json.dumps(self._data, indent=2, ensure_ascii=False),
-                encoding="utf-8",
             )
 
     def get(self, key: str, default: Any = None) -> Any:

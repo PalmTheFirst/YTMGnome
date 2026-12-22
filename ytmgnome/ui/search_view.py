@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import gi
@@ -25,6 +26,73 @@ SEARCH_FILTERS = [
     ("artists", "Artiesten"),
     ("playlists", "Afspeellijsten"),
 ]
+
+
+def repair_search_results(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Patch gaps in ytmusicapi's parsing of the (Dutch) unfiltered search page.
+
+    * The top-result artist card only carries ``artists`` (no title/browseId), so it rendered
+      as "Onbekend" and could not be opened; its "subscribers" is a word ("Maandelijks").
+    * The songs inside that card come without any artist ("Onbekende artiest").
+    """
+    out = [dict(r) for r in results if isinstance(r, dict)]
+    if not out:
+        return out
+    top = out[0]
+    top_artist: dict[str, str] | None = None
+    if top.get("resultType") == "artist":
+        arts = top.get("artists") or []
+        if arts and isinstance(arts[0], dict) and arts[0].get("name"):
+            top_artist = {"name": str(arts[0]["name"]), "id": str(arts[0].get("id") or "")}
+            top.setdefault("artist", top_artist["name"])
+            top["title"] = top.get("title") or top_artist["name"]
+            if not top.get("browseId") and top_artist["id"]:
+                top["browseId"] = top_artist["id"]
+    subs = top.get("subscribers")
+    if subs and not any(ch.isdigit() for ch in str(subs)):
+        top.pop("subscribers", None)
+    if top_artist:
+        for r in out[1:]:
+            if r.get("artists"):
+                break
+            if r.get("videoId"):
+                r["artists"] = [dict(top_artist)]
+    return out
+
+
+def merge_song_results(
+    mixed: list[dict[str, Any]], songs: list[dict[str, Any]], limit: int = 16
+) -> list[dict[str, Any]]:
+    """Songs + videos for the "Alles" tab.
+
+    The mixed page lacks album and duration for its song shelf, so prefer the dedicated
+    songs search (fetched in parallel) and append the videos from the mixed page.
+    """
+    picked: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def _add(r: dict[str, Any]) -> None:
+        vid = str(r.get("videoId") or "")
+        if vid and vid not in seen:
+            seen.add(vid)
+            picked.append(r)
+
+    mixed_tracks = [
+        r for r in mixed if r.get("videoId") and r.get("resultType") in ("song", "video", None)
+    ]
+    # A song/video top result stays first
+    if mixed and mixed[0].get("videoId") and mixed[0].get("resultType") in ("song", "video"):
+        _add(mixed[0])
+    if songs:
+        for r in songs[:10]:
+            _add(r)
+        for r in mixed_tracks:
+            if r.get("resultType") == "video":
+                _add(r)
+    else:
+        for r in mixed_tracks:
+            _add(r)
+    return picked[:limit]
 
 
 class SearchView(Gtk.ScrolledWindow):
@@ -139,12 +207,24 @@ class SearchView(Gtk.ScrolledWindow):
 
         def _worker() -> None:
             try:
-                results = self._ytm.search(q, filter_type=flt, limit=25)
+                songs: list[dict[str, Any]] = []
+                if flt is None:
+                    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="search") as pool:
+                        f_mixed = pool.submit(self._ytm.search, q, None, 25)
+                        f_songs = pool.submit(self._ytm.search, q, "songs", 20)
+                        results = f_mixed.result()
+                        try:
+                            songs = f_songs.result()
+                        except Exception:
+                            songs = []
+                else:
+                    results = self._ytm.search(q, filter_type=flt, limit=25)
+                results = repair_search_results(results)
 
                 def _apply() -> bool:
                     if gen != self._search_gen:
                         return False
-                    self._render_results(results)
+                    self._render_results(results, songs)
                     return False
 
                 GLib.idle_add(_apply)
@@ -175,20 +255,23 @@ class SearchView(Gtk.ScrolledWindow):
         box.append(retry)
         self._results_box.append(box)
 
-    def _render_results(self, results: list[dict[str, Any]]) -> None:
+    def _render_results(
+        self, results: list[dict[str, Any]], songs: list[dict[str, Any]] | None = None
+    ) -> None:
         self._clear_box(self._results_box)
-        if not results:
+        if not results and not songs:
             lbl = Gtk.Label(label=f"Geen resultaten gevonden voor \"{self._query}\".")
             lbl.add_css_class("card-subtitle")
             lbl.set_margin_top(40)
             self._results_box.append(lbl)
             return
 
-        songs_and_videos = [
+        all_tracks = [
             r for r in results if r.get("videoId") and r.get("resultType") in ("song", "video", None)
         ]
-        song_ids = {id(r) for r in songs_and_videos}
-        other_cards = [r for r in results if id(r) not in song_ids]
+        track_ids = {id(r) for r in all_tracks}
+        other_cards = [r for r in results if id(r) not in track_ids]
+        songs_and_videos = merge_song_results(results, songs or []) if songs else all_tracks
 
         if songs_and_videos:
             sec = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)

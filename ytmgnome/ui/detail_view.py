@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import threading
-import weakref
 from collections.abc import Callable
 from typing import Any
 
@@ -27,6 +26,17 @@ from ytmgnome.ui.widgets import (
     make_async_picture,
     make_shelf_scroll_controls,
 )
+
+
+class _BackdropPicture(Gtk.Picture):
+    """Picture that fills whatever space it gets but never requests any.
+
+    A plain Gtk.Picture reports the (square) blurred texture's aspect-ratio height as its
+    natural size, which made hero cards ~100 px taller than their content once it loaded.
+    """
+
+    def do_measure(self, orientation: Gtk.Orientation, for_size: int) -> tuple[int, int, int, int]:
+        return 0, 0, -1, -1
 
 
 def _make_btn_content(icon_name: str, label: str) -> Gtk.Box:
@@ -113,18 +123,20 @@ class DetailPage(Adw.NavigationPage):
         overlay.add_css_class("hero-card")
         overlay.set_overflow(Gtk.Overflow.HIDDEN)
 
-        bg_pic = Gtk.Picture()
+        bg_pic = _BackdropPicture()
         bg_pic.set_content_fit(Gtk.ContentFit.COVER)
         bg_pic.set_can_shrink(True)
         overlay.set_child(bg_pic)
 
         if cover_url and self._blur_enabled:
-            bg_ref = weakref.ref(bg_pic)
+            # Strong reference on purpose (see make_async_picture): a weakref to the wrapper dies
+            # immediately, so the blurred backdrop never appeared.
+            def _on_backdrop(tex: Any) -> None:
+                if tex is not None:
+                    bg_pic.set_paintable(tex)
+
             self._image_cache.load_blurred_backdrop_async(
-                cover_url,
-                lambda tex: (bg_ref().set_paintable(tex) if tex and bg_ref() is not None else None),
-                radius=26,
-                brightness=0.50,
+                cover_url, _on_backdrop, radius=26, brightness=0.50
             )
 
         veil = Gtk.Box()
@@ -163,10 +175,15 @@ class DetailPage(Adw.NavigationPage):
         right.append(tl)
 
         if description:
-            dl = Gtk.Label(label=description, xalign=0.0, wrap=True)
+            # One paragraph: Pango applies set_lines() per paragraph, so multi-paragraph
+            # (Wikipedia) descriptions grew far taller than 3 lines and pushed the
+            # Afspelen/Shuffle buttons out of the clipped hero card.
+            flat = " ".join(description.split())
+            dl = Gtk.Label(label=flat, xalign=0.0, wrap=True)
             dl.add_css_class("learn-body")
             dl.set_lines(3)
             dl.set_ellipsize(Pango.EllipsizeMode.END)
+            dl.set_tooltip_text(description[:1200])
             right.append(dl)
 
         btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
@@ -450,6 +467,10 @@ class DetailPage(Adw.NavigationPage):
         if self._closed:
             return False
         self._clear()
+        # ytmusicapi parse errors embed the whole JSON response: keep only the gist
+        msg = msg.split(" on {", 1)[0].strip()
+        if len(msg) > 220:
+            msg = msg[:219] + "…"
         lbl = Gtk.Label(label=msg, wrap=True)
         lbl.add_css_class("card-subtitle")
         lbl.set_margin_top(40)

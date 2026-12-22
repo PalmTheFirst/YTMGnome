@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import threading
 from collections.abc import Callable
 from typing import Any
@@ -54,8 +55,9 @@ class ProfileManagerDialog(Adw.Dialog):
         self._on_notify = on_notify
 
         self.set_title("Profielen & Brand Accounts")
+        # Size to the content instead of a fixed 500 px height, which left a large empty
+        # dark area under the profile list (Adw.Dialog still caps it to the window size).
         self.set_content_width(620)
-        self.set_content_height(500)
 
         toolbar = Adw.ToolbarView()
         header = Adw.HeaderBar()
@@ -63,6 +65,7 @@ class ProfileManagerDialog(Adw.Dialog):
 
         scroll = Gtk.ScrolledWindow()
         scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_propagate_natural_height(True)
 
         clamp = Adw.Clamp(maximum_size=580)
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
@@ -246,10 +249,16 @@ class ProfileManagerDialog(Adw.Dialog):
                 prof.auth_user,
                 prof.headers.get("User-Agent", DEFAULT_USER_AGENT),
             )
-            if channels:
-                prof.discovered_channels = channels
-                self._pm.save_profile(prof, make_default=False)
-            GLib.idle_add(self._render_discovered_channels, prof, channels)
+
+            def _apply() -> bool:
+                # Mutate & persist the shared profile on the GTK main thread only
+                if channels:
+                    prof.discovered_channels = channels
+                    with contextlib.suppress(Exception):
+                        self._pm.save_profile(prof, make_default=False)
+                return self._render_discovered_channels(prof, channels)
+
+            GLib.idle_add(_apply)
 
         threading.Thread(target=_worker, daemon=True).start()
 

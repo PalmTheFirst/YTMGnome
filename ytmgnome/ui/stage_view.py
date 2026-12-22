@@ -85,6 +85,9 @@ class StageView(Gtk.Box):
         self._body = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=24)
         self._body.set_vexpand(True)
         self._body.set_hexpand(True)
+        # Equal columns in split mode: otherwise the cover's large natural width squeezed the
+        # lyrics into a ~120 px strip (only visible children count, so single modes still fill).
+        self._body.set_homogeneous(True)
         self.append(self._body)
 
         # Video / Cover Pane
@@ -104,6 +107,9 @@ class StageView(Gtk.Box):
 
         self._stage_media_stack = Gtk.Stack()
         self._stage_media_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        # Fill the 16:9 frame so CONTAIN centers the cover/video instead of hugging the left edge
+        self._stage_media_stack.set_hexpand(True)
+        self._stage_media_stack.set_vexpand(True)
 
         self._cover_pic = Gtk.Picture()
         self._cover_pic.set_content_fit(Gtk.ContentFit.CONTAIN)
@@ -237,6 +243,8 @@ class StageView(Gtk.Box):
                     self._cover_pic.set_paintable(tex)
 
             self._image_cache.load_async(art, _set_cover)
+        else:
+            self._cover_pic.set_paintable(None)
         self._update_media_child()
         self._load_lyrics(track)
 
