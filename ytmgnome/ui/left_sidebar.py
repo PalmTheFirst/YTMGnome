@@ -507,6 +507,9 @@ class LeftMiniPlayerSidebar(Gtk.Box):
                         self._media_stack.set_visible_child_name("art")
 
             self._image_cache.load_async(art_url, _set_art)
+        else:
+            # Don't keep showing the previous track's cover
+            self._art_pic.set_paintable(None)
 
         if self._player.video_mode:
             self._media_stack.set_visible_child_name("video")

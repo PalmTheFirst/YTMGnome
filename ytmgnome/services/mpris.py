@@ -45,6 +45,9 @@ MPRIS_INTROSPECTION_XML = """
       <arg direction="in" name="TrackId" type="o"/>
       <arg direction="in" name="Position" type="x"/>
     </method>
+    <signal name="Seeked">
+      <arg name="Position" type="x"/>
+    </signal>
     <property name="PlaybackStatus" type="s" access="read"/>
     <property name="LoopStatus" type="s" access="readwrite"/>
     <property name="Rate" type="d" access="readwrite"/>
@@ -106,6 +109,7 @@ class MPRISService:
         player.connect("state-changed", lambda *_: self._emit_changed(["PlaybackStatus"]))
         player.connect("playback-options-changed", lambda *_: self._emit_changed(["Shuffle", "LoopStatus"]))
         player.connect("volume-changed", lambda *_: self._emit_changed(["Volume"]))
+        player.connect("seeked", self._on_player_seeked)
 
     def shutdown(self) -> None:
         if self._conn is not None:
@@ -135,12 +139,29 @@ class MPRISService:
             return "Stopped"
         return "Playing" if self._player.is_playing else "Paused"
 
+    def _current_track_id(self) -> str:
+        track = self._player.current_track or {}
+        raw_vid = str(track.get("videoId") or "none")
+        vid = re.sub(r"[^A-Za-z0-9_]", "_", raw_vid) or "none"
+        return f"/nl/ytmgnome/track/{vid}"
+
+    def _on_player_seeked(self, _player: PlayerEngine, position: float) -> None:
+        """Emit MPRIS Seeked so GNOME Shell's position slider stays in sync after seeks."""
+        if self._conn is None:
+            return
+        with contextlib.suppress(Exception):
+            self._conn.emit_signal(
+                None,
+                MPRIS_OBJECT_PATH,
+                MPRIS_PLAYER_IFACE,
+                "Seeked",
+                GLib.Variant("(x)", (int(position * 1_000_000),)),
+            )
+
     def _metadata_variant(self) -> GLib.Variant:
         track = self._player.current_track
         if not track:
             return GLib.Variant("a{sv}", {})
-        raw_vid = str(track.get("videoId") or "none")
-        vid = re.sub(r"[^A-Za-z0-9_]", "_", raw_vid) or "none"
         artists = [
             str(a["name"])
             for a in (track.get("artists") or [{"name": track.get("artist_text", "")}])
@@ -148,7 +169,7 @@ class MPRISService:
         ]
         dur_sec = max(float(self._player.duration or 0.0), float(track.get("duration_seconds") or 0.0))
         meta: dict[str, GLib.Variant] = {
-            "mpris:trackid": GLib.Variant("o", f"/nl/ytmgnome/track/{vid}"),
+            "mpris:trackid": GLib.Variant("o", self._current_track_id()),
             "xesam:title": GLib.Variant("s", str(track.get("title") or "Onbekend")),
             "xesam:artist": GLib.Variant("as", artists or ["Onbekende artiest"]),
             "xesam:album": GLib.Variant("s", str(track.get("album_name") or "")),
@@ -208,8 +229,10 @@ class MPRISService:
                 offset_us = params.unpack()[0]
                 self._player.seek(self._player.position + offset_us / 1_000_000.0)
             elif method == "SetPosition":
-                _tid, pos_us = params.unpack()
-                self._player.seek(pos_us / 1_000_000.0)
+                tid, pos_us = params.unpack()
+                # Per MPRIS spec: ignore requests for a track that is no longer current
+                if tid == self._current_track_id() and pos_us >= 0:
+                    self._player.seek(pos_us / 1_000_000.0)
         invocation.return_value(None)
 
     def _get_player_prop(self, prop: str) -> GLib.Variant | None:

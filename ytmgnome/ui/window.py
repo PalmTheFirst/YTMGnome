@@ -8,7 +8,7 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gdk, Gio, Gtk
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 
 from ytmgnome import APP_NAME
 from ytmgnome.config import SettingsManager
@@ -177,7 +177,7 @@ class MainWindow(Adw.ApplicationWindow):
             on_open_artist=self.open_artist,
             on_open_album=self.open_album,
             on_open_stage=self.open_stage,
-            on_notify=self.notify,
+            on_notify=self.show_toast,
         )
         self._paned.set_start_child(self._sidebar)
 
@@ -193,7 +193,7 @@ class MainWindow(Adw.ApplicationWindow):
             player=player,
             image_cache=image_cache,
             on_activate_item=self.activate_item,
-            on_notify=self.notify,
+            on_notify=self.show_toast,
         )
         self._explore_view = ExploreView(
             ytm=ytm,
@@ -201,7 +201,7 @@ class MainWindow(Adw.ApplicationWindow):
             image_cache=image_cache,
             on_activate_item=self.activate_item,
             on_open_mood=self.open_mood,
-            on_notify=self.notify,
+            on_notify=self.show_toast,
         )
         self._library_view = LibraryView(
             ytm=ytm,
@@ -209,7 +209,7 @@ class MainWindow(Adw.ApplicationWindow):
             image_cache=image_cache,
             on_activate_item=self.activate_item,
             on_open_login=self.open_login_window,
-            on_notify=self.notify,
+            on_notify=self.show_toast,
         )
         self._stage_view = StageView(
             player=player,
@@ -221,7 +221,7 @@ class MainWindow(Adw.ApplicationWindow):
             player=player,
             image_cache=image_cache,
             on_activate_item=self.activate_item,
-            on_notify=self.notify,
+            on_notify=self.show_toast,
         )
 
         self._view_stack.add_titled_with_icon(self._home_view, "home", "Home", "go-home-symbolic")
@@ -243,17 +243,22 @@ class MainWindow(Adw.ApplicationWindow):
 
         # Connect player signals for unified blur backdrop, dynamic theme & error toasts
         player.connect("track-changed", self._on_track_changed)
-        player.connect("error-occurred", lambda _p, msg: self.notify(msg))
+        player.connect("error-occurred", lambda _p, msg: self.show_toast(msg))
 
         # Save window geometry on close
         self.connect("close-request", self._on_close_request)
+
+        # Sign-in happens lazily on a worker thread; surface failures once they are known
+        self._ytm.add_auth_error_listener(
+            lambda msg: GLib.idle_add(self._on_background_auth_error, msg)
+        )
 
         # Initialize active profile UI & initial Home load
         self._rebuild_profile_menu()
         self._home_view.reload()
 
         if self._ytm.last_auth_error:
-            self.notify(f"Profielsessie aandacht vereist: {self._ytm.last_auth_error}")
+            self.show_toast(f"Profielsessie aandacht vereist: {self._ytm.last_auth_error}")
 
     # --- Actions & Shortcuts ---
 
@@ -318,10 +323,17 @@ class MainWindow(Adw.ApplicationWindow):
 
     # --- Notifications, Unified Blur Backdrop & Dynamic Theme ---
 
-    def notify(self, message: str) -> None:
+    def show_toast(self, message: str) -> None:
+        # (Named show_toast, not notify: that shadowed GObject.Object.notify().)
         toast = Adw.Toast.new(message)
         toast.set_timeout(3)
         self._toast_overlay.add_toast(toast)
+
+    def _on_background_auth_error(self, message: str) -> bool:
+        self.show_toast(f"Profiel kon niet aanmelden: {message}")
+        if self._view_stack.get_visible_child_name() == "library":
+            self._library_view.refresh(force=True)
+        return False
 
     def _set_blur_enabled(self, enabled: bool) -> None:
         self._blur_enabled = enabled
@@ -435,7 +447,7 @@ class MainWindow(Adw.ApplicationWindow):
             player=self._player,
             image_cache=self._image_cache,
             on_activate_item=self.activate_item,
-            on_notify=self.notify,
+            on_notify=self.show_toast,
             blur_enabled=self._blur_enabled,
         )
         self._nav_view.push(page)
@@ -448,7 +460,7 @@ class MainWindow(Adw.ApplicationWindow):
             player=self._player,
             image_cache=self._image_cache,
             on_activate_item=self.activate_item,
-            on_notify=self.notify,
+            on_notify=self.show_toast,
             blur_enabled=self._blur_enabled,
         )
         self._nav_view.push(page)
@@ -461,7 +473,7 @@ class MainWindow(Adw.ApplicationWindow):
             player=self._player,
             image_cache=self._image_cache,
             on_activate_item=self.activate_item,
-            on_notify=self.notify,
+            on_notify=self.show_toast,
             blur_enabled=self._blur_enabled,
         )
         self._nav_view.push(page)
@@ -474,7 +486,7 @@ class MainWindow(Adw.ApplicationWindow):
             player=self._player,
             image_cache=self._image_cache,
             on_activate_item=self.activate_item,
-            on_notify=self.notify,
+            on_notify=self.show_toast,
             blur_enabled=self._blur_enabled,
         )
         self._nav_view.push(page)
@@ -484,16 +496,16 @@ class MainWindow(Adw.ApplicationWindow):
         name = self._view_stack.get_visible_child_name()
         if name == "home":
             self._home_view.reload()
-            self.notify("Startpagina vernieuwd")
+            self.show_toast("Startpagina vernieuwd")
         elif name == "explore":
             self._explore_view.reload()
-            self.notify("Ontdekken vernieuwd")
+            self.show_toast("Ontdekken vernieuwd")
         elif name == "library":
             self._library_view.refresh(force=True)
-            self.notify("Bibliotheek vernieuwd")
+            self.show_toast("Bibliotheek vernieuwd")
         elif name == "search" and self._search_view.current_query:
             self._search_view.run_search(self._search_view.current_query)
-            self.notify("Zoekresultaten vernieuwd")
+            self.show_toast("Zoekresultaten vernieuwd")
 
     # --- Profile Switcher, Brand Accounts & Separate Native Login Window ---
 
@@ -596,7 +608,7 @@ class MainWindow(Adw.ApplicationWindow):
         self._library_view.refresh(force=True)
         self._explore_view.reset_for_profile()
         if not ok and self._ytm.last_auth_error:
-            self.notify(f"Profiel kon niet aanmelden: {self._ytm.last_auth_error}")
+            self.show_toast(f"Profiel kon niet aanmelden: {self._ytm.last_auth_error}")
 
     def open_login_window(self) -> None:
         if self._login_window is not None:
@@ -606,7 +618,7 @@ class MainWindow(Adw.ApplicationWindow):
         def _on_logged_in(prof: Profile) -> None:
             self._login_window = None
             self.switch_profile(prof)
-            self.notify(f"Ingelogd als \"{prof.name}\"!")
+            self.show_toast(f"Ingelogd als \"{prof.name}\"!")
 
         win = LoginWindow(
             settings=self._settings,
@@ -628,7 +640,7 @@ class MainWindow(Adw.ApplicationWindow):
             on_switch_profile=self.switch_profile,
             on_profiles_updated=self._rebuild_profile_menu,
             on_open_login=self.open_login_window,
-            on_notify=self.notify,
+            on_notify=self.show_toast,
         )
         dlg.present(self)
 
@@ -636,13 +648,16 @@ class MainWindow(Adw.ApplicationWindow):
 
     def open_preferences(self) -> None:
         dlg = Adw.PreferencesDialog(title="Voorkeuren")
+        # The default height (416 px) cut the last row off and forced a scrollbar
+        dlg.set_content_height(470)
         page = Adw.PreferencesPage(title="Algemeen", icon_name="preferences-system-symbolic")
 
         # Appearance & Blur group
-        vis_grp = Adw.PreferencesGroup(title="Uiterlijk & Effecten")
+        vis_grp = Adw.PreferencesGroup(title="Uiterlijk &amp; effecten")
 
         blur_row = Adw.SwitchRow(
-            title="Blur- & glasachtergronden",
+            title="Blur- en glasachtergronden",
+            use_markup=False,
             subtitle="Zachte Gaussian-blur van albumhoezen achter het hele venster",
             active=bool(self._settings.get("enable_blur_effects", True)),
         )
@@ -656,7 +671,8 @@ class MainWindow(Adw.ApplicationWindow):
         vis_grp.add(blur_row)
 
         theme_row = Adw.SwitchRow(
-            title="Dynamische albumkleuren & gradiënten",
+            title="Dynamische albumkleuren en gradiënten",
+            use_markup=False,
             subtitle="Past accentkleur en achtergrondgradiënten automatisch aan op het huidige nummer",
             active=bool(self._settings.get("dynamic_theme", True)),
         )
@@ -671,7 +687,7 @@ class MainWindow(Adw.ApplicationWindow):
         page.add(vis_grp)
 
         # Playback group
-        play_grp = Adw.PreferencesGroup(title="Afspelen & Video")
+        play_grp = Adw.PreferencesGroup(title="Afspelen &amp; video")
 
         qual_opts = ["480", "720", "1080"]
         qual_row = Adw.ComboRow(

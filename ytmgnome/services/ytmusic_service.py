@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import contextlib
+import locale
 import threading
+import time
+from collections.abc import Callable, Iterator
+from concurrent.futures import Future
 from pathlib import Path
 from typing import Any, cast
 
+import requests
 from ytmusicapi import OAuthCredentials, YTMusic
 from ytmusicapi.navigation import SINGLE_COLUMN_TAB, nav
 from ytmusicapi.parsers.browsing import parse_mixed_content
@@ -122,6 +127,30 @@ def normalize_track(item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+# Re-entrant: _build_client() holds it while falling back to _build_guest_client()
+_LOCALE_LOCK = threading.RLock()
+
+
+@contextlib.contextmanager
+def _preserve_process_locale() -> Iterator[None]:
+    """ytmusicapi calls setlocale(LC_ALL, <language>) in its constructor.
+
+    "nl" is not a valid locale name, so it silently switched the whole app to en_US.UTF-8
+    (GTK/libadwaita built-in strings turned English). Restore whatever was active before.
+    """
+    with _LOCALE_LOCK:
+        try:
+            saved: str | None = locale.setlocale(locale.LC_ALL)
+        except locale.Error:
+            saved = None
+        try:
+            yield
+        finally:
+            if saved is not None:
+                with contextlib.suppress(locale.Error):
+                    locale.setlocale(locale.LC_ALL, saved)
+
+
 def _extract_continuation_token(container: dict[str, Any]) -> str:
     """Extract next continuation token from either legacy continuations or continuationItemRenderer."""
     continuations = container.get("continuations")
@@ -149,18 +178,99 @@ def _extract_continuation_token(container: dict[str, Any]) -> str:
 class YTMusicService:
     """Wraps ytmusicapi.YTMusic with thread-safe profile switching (Browser + OAuth + Brand Accounts)."""
 
+    WATCH_CACHE_TTL = 600.0
+
     def __init__(self, language: str = "nl", location: str = "NL") -> None:
         self._lock = threading.RLock()
+        self._build_lock = threading.Lock()
         self._language = language
         self._location = location
         self._profile: Profile = make_guest_profile()
         self._auth_active: bool = False
         self._last_auth_error: str = ""
-        self._yt: YTMusic = self._build_guest_client()
+        # Built lazily on a worker thread: constructing an authenticated client performs a
+        # network request (visitor id), which used to freeze the UI at startup/profile switch.
+        self._yt: YTMusic | None = None
+        self._generation = 0
+        self._auth_listeners: list[Callable[[str], None]] = []
+        self._call_cache: dict[tuple[Any, ...], tuple[float, Any]] = {}
+        self._inflight: dict[tuple[Any, ...], Future[Any]] = {}
+
+    def add_auth_error_listener(self, callback: Callable[[str], None]) -> None:
+        """callback(message) is invoked from a worker thread when lazy sign-in fails."""
+        with self._lock:
+            self._auth_listeners.append(callback)
 
     def _client(self) -> YTMusic:
         with self._lock:
-            return self._yt
+            if self._yt is not None:
+                return self._yt
+        with self._build_lock:
+            with self._lock:
+                if self._yt is not None:
+                    return self._yt
+                profile = self._profile
+                gen = self._generation
+            new_yt, auth_ok, err = self._build_client(profile)
+            listeners: list[Callable[[str], None]] = []
+            with self._lock:
+                if gen == self._generation:
+                    # Only report failures the cheap precheck in set_profile() did not
+                    # already surface (avoids the same toast twice).
+                    is_new_error = bool(err) and not auth_ok and err != self._last_auth_error
+                    self._yt = new_yt
+                    self._auth_active = auth_ok
+                    self._last_auth_error = err
+                    if is_new_error:
+                        listeners = list(self._auth_listeners)
+            for cb in listeners:
+                with contextlib.suppress(Exception):
+                    cb(err)
+            return new_yt
+
+    def prewarm(self) -> None:
+        """Build the client for the active profile in the background."""
+
+        def _run() -> None:
+            with contextlib.suppress(Exception):
+                self._client()
+
+        threading.Thread(target=_run, name="ytm-prewarm", daemon=True).start()
+
+    def _cached_call(self, key: tuple[Any, ...], ttl: float, fn: Callable[[], Any]) -> Any:
+        """Share one in-flight request between concurrent callers and cache non-empty results."""
+        with self._lock:
+            full_key = (self._generation, *key)
+            now = time.monotonic()
+            hit = self._call_cache.get(full_key)
+            if hit is not None and hit[0] > now:
+                return hit[1]
+            fut = self._inflight.get(full_key)
+            owner = fut is None
+            if fut is None:
+                fut = Future()
+                self._inflight[full_key] = fut
+        if not owner:
+            return fut.result()
+        try:
+            res = fn()
+        except BaseException as exc:
+            with self._lock:
+                self._inflight.pop(full_key, None)
+            fut.set_exception(exc)
+            raise
+        with self._lock:
+            self._inflight.pop(full_key, None)
+            if res:
+                self._call_cache[full_key] = (time.monotonic() + ttl, res)
+                if len(self._call_cache) > 64:
+                    now = time.monotonic()
+                    for k in [k for k, (exp, _v) in self._call_cache.items() if exp <= now]:
+                        self._call_cache.pop(k, None)
+                    while len(self._call_cache) > 64:
+                        self._call_cache.pop(next(iter(self._call_cache)))
+        fut.set_result(res)
+        return res
 
     @property
     def language(self) -> str:
@@ -188,16 +298,26 @@ class YTMusicService:
             return self._last_auth_error
 
     def _build_guest_client(self) -> YTMusic:
-        try:
-            return YTMusic(language=self._language, location=self._location)
-        except Exception:
+        with _preserve_process_locale():
             try:
-                return YTMusic(language=self._language)
+                return YTMusic(language=self._language, location=self._location)
             except Exception:
-                return YTMusic()
+                try:
+                    return YTMusic(language=self._language)
+                except Exception:
+                    return YTMusic()
 
     def _build_client(self, profile: Profile) -> tuple[YTMusic, bool, str]:
-        """Build a YTMusic instance for profile. Never raises on broken/expired credentials."""
+        """Build a YTMusic instance for profile.
+
+        Never raises on broken/expired credentials (falls back to a guest client), but network
+        errors propagate so the build is retried on the next call instead of silently
+        downgrading the session to guest for the rest of the run.
+        """
+        with _preserve_process_locale():
+            return self._build_client_unlocked(profile)
+
+    def _build_client_unlocked(self, profile: Profile) -> tuple[YTMusic, bool, str]:
         if not profile.is_authenticated:
             return self._build_guest_client(), False, ""
 
@@ -216,6 +336,7 @@ class YTMusicService:
                 client_id=profile.oauth_client_id,
                 client_secret=profile.oauth_client_secret,
             )
+            last_err = ""
             for kwargs in (
                 {"language": self._language, "location": self._location},
                 {"language": self._language},
@@ -223,6 +344,8 @@ class YTMusicService:
                 try:
                     yt = YTMusic(auth=auth_arg, oauth_credentials=creds, user=user_id, **kwargs)
                     return yt, True, ""
+                except requests.exceptions.RequestException:
+                    raise
                 except Exception as exc:
                     last_err = str(exc)
             return self._build_guest_client(), False, last_err
@@ -243,17 +366,38 @@ class YTMusicService:
             try:
                 yt = YTMusic(auth=headers, user=user_id, **kwargs)
                 return yt, True, ""
+            except requests.exceptions.RequestException:
+                raise
             except Exception as exc:
                 last_err = str(exc)
         return self._build_guest_client(), False, last_err
 
+    @staticmethod
+    def _precheck(profile: Profile) -> tuple[bool, str]:
+        """Cheap, network-free credential sanity check used for instant profile switching."""
+        if not profile.is_authenticated:
+            return False, ""
+        if profile.auth_type == "oauth":
+            if not profile.oauth_client_id or not profile.oauth_client_secret:
+                return False, "OAuth Client ID of Client Secret ontbreekt voor dit profiel."
+            return True, ""
+        headers = profile.get_ytmusic_headers()
+        cookie = str((headers or {}).get("Cookie") or (headers or {}).get("cookie") or "")
+        if not headers or "__Secure-3PAPISID=" not in cookie:
+            return False, "Profiel bevat geen geldige YouTube-cookies meer."
+        return True, ""
+
     def set_profile(self, profile: Profile) -> bool:
-        new_yt, auth_ok, err = self._build_client(profile)
+        """Switch profile instantly; the client itself is built lazily on a worker thread."""
+        auth_ok, err = self._precheck(profile)
         with self._lock:
+            self._generation += 1
             self._profile = profile
-            self._yt = new_yt
+            self._yt = None
             self._auth_active = auth_ok
             self._last_auth_error = err
+            self._call_cache.clear()
+        self.prewarm()
         return auth_ok or profile.is_guest
 
     def set_language_location(self, language: str, location: str) -> None:
@@ -272,10 +416,10 @@ class YTMusicService:
         except Exception:
             return None
 
-    def get_home_with_chips(
-        self, chip_params: str | None = None, limit: int = 3
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        """Fetch YouTube Music Home page with real Mood filter chips + parsed shelves."""
+    def get_home_page(
+        self, chip_params: str | None = None
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
+        """First page of the YouTube Music Home: (mood chips, parsed shelves, continuation token)."""
         yt = self._client()
         body: dict[str, Any] = {"browseId": "FEmusic_home"}
         if chip_params:
@@ -288,7 +432,7 @@ class YTMusicService:
             resp = yt._send_request("browse", body)
         except Exception:
             if not chip_params:
-                return [], yt.get_home(limit=limit) or []
+                return [], yt.get_home(limit=3) or [], ""
             raise
 
         # Extract Mood filter chips from chipCloudRenderer
@@ -327,37 +471,45 @@ class YTMusicService:
                             }
                         )
 
-        # Parse home sections + follow continuations
+        token = ""
         try:
             section_list = nav(resp, [*SINGLE_COLUMN_TAB, "sectionListRenderer"])
             results = section_list.get("contents", [])
-            parsed = parse_mixed_content(results)
-            sections.extend(s for s in parsed if isinstance(s, dict))
-
+            sections.extend(s for s in parse_mixed_content(results) if isinstance(s, dict))
             token = _extract_continuation_token(section_list)
-            fetched = 1
-            while token and fetched < limit:
-                try:
-                    c_resp = yt._send_request(
-                        "browse",
-                        {},
-                        additionalParams=f"&ctoken={token}&continuation={token}&type=next",
-                    )
-                    c_sec = c_resp.get("continuationContents", {}).get(
-                        "sectionListContinuation", {}
-                    )
-                    c_items = c_sec.get("contents", [])
-                    if c_items:
-                        sections.extend(s for s in parse_mixed_content(c_items) if isinstance(s, dict))
-                    token = _extract_continuation_token(c_sec)
-                    fetched += 1
-                except Exception:
-                    break
         except Exception:
             if not chip_params:
                 with contextlib.suppress(Exception):
-                    sections = yt.get_home(limit=limit) or []
+                    sections = yt.get_home(limit=3) or []
 
+        return chips, sections, token
+
+    def get_home_continuation(self, token: str) -> tuple[list[dict[str, Any]], str]:
+        """Next batch of Home shelves for a continuation token: (shelves, next token)."""
+        yt = self._client()
+        c_resp = yt._send_request(
+            "browse",
+            {},
+            additionalParams=f"&ctoken={token}&continuation={token}&type=next",
+        )
+        c_sec = c_resp.get("continuationContents", {}).get("sectionListContinuation", {})
+        c_items = c_sec.get("contents", [])
+        sections = [s for s in parse_mixed_content(c_items) if isinstance(s, dict)] if c_items else []
+        return sections, _extract_continuation_token(c_sec)
+
+    def get_home_with_chips(
+        self, chip_params: str | None = None, limit: int = 3
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Fetch YouTube Music Home page with real Mood filter chips + parsed shelves."""
+        chips, sections, token = self.get_home_page(chip_params)
+        fetched = 1
+        while token and fetched < limit:
+            try:
+                more, token = self.get_home_continuation(token)
+            except Exception:
+                break
+            sections.extend(more)
+            fetched += 1
         return chips, sections
 
     def get_mood_categories(self) -> dict[str, list[dict[str, str]]]:
@@ -379,14 +531,14 @@ class YTMusicService:
             return {}
 
     def get_charts(self, country: str | None = None) -> dict[str, Any]:
-        yt = self._client()
         target_country = country or self.location or "NL"
         try:
+            yt = self._client()
             res = yt.get_charts(country=target_country)
             return res if isinstance(res, dict) else {}
         except Exception:
             try:
-                res = yt.get_charts(country="ZZ")
+                res = self._client().get_charts(country="ZZ")
                 return res if isinstance(res, dict) else {}
             except Exception:
                 return {}
@@ -438,26 +590,34 @@ class YTMusicService:
         shuffle: bool = False,
     ) -> dict[str, Any]:
         pid = playlist_id[2:] if playlist_id and playlist_id.startswith("VL") else playlist_id
-        try:
-            res = self._client().get_watch_playlist(
-                videoId=video_id,
-                playlistId=pid,
-                limit=limit,
-                radio=radio,
-                shuffle=shuffle,
-            )
-            return res if isinstance(res, dict) else {}
-        except Exception:
-            return {}
+
+        def _fetch() -> dict[str, Any]:
+            try:
+                res = self._client().get_watch_playlist(
+                    videoId=video_id,
+                    playlistId=pid,
+                    limit=limit,
+                    radio=radio,
+                    shuffle=shuffle,
+                )
+                return res if isinstance(res, dict) else {}
+            except Exception:
+                return {}
+
+        if shuffle:
+            return _fetch()
+        # Lyrics + knowledge panel request the very same watch playlist for every track change.
+        key = ("watch", video_id, pid, limit, radio)
+        return cast(dict[str, Any], self._cached_call(key, self.WATCH_CACHE_TTL, _fetch))
 
     def get_lyrics_timed(self, browse_id: str) -> dict[str, Any] | None:
-        yt = self._client()
         try:
+            yt = self._client()
             res = yt.get_lyrics(browse_id, timestamps=True)
             return dict(res) if res else None
         except Exception:
             try:
-                res = yt.get_lyrics(browse_id, timestamps=False)
+                res = self._client().get_lyrics(browse_id, timestamps=False)
                 return dict(res) if res else None
             except Exception:
                 return None

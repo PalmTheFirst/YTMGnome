@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import weakref
 from collections.abc import Callable
 from typing import Any
 
@@ -106,13 +105,13 @@ def make_async_picture(
     overlay.set_measure_overlay(pic, False)
 
     if url:
-        pic_ref = weakref.ref(pic)
-
+        # Hold a strong reference: a weakref to a plain PyGObject child wrapper dies as soon as
+        # this function returns (the wrapper has no instance dict), so the texture never arrived.
+        # The closure is released by the cache right after delivery, so nothing leaks.
         def _on_tex(tex: Gdk.Texture | None) -> None:
-            target = pic_ref()
-            if tex is not None and target is not None:
-                target.set_paintable(tex)
-                target.set_visible(True)
+            if tex is not None:
+                pic.set_paintable(tex)
+                pic.set_visible(True)
 
         image_cache.load_async(url, _on_tex)
 
@@ -193,7 +192,13 @@ class MediaCard(Gtk.Box):
         self.item = item
         self.add_css_class("media-card")
         self.set_cursor_from_name("pointer")
-        self.set_valign(Gtk.Align.START)
+        # FILL: every card in a shelf row gets the same height (tallest card) instead of a
+        # ragged row of 1-line / 2-line / description cards.
+        self.set_valign(Gtk.Align.FILL)
+        # In FlowBox grids the child cell is wider than the card: center it instead of
+        # stretching (stretched cards had text misaligned with the centered artwork).
+        self.set_halign(Gtk.Align.CENTER)
+        self.set_hexpand(False)
 
         width = 228 if wide else 160
         height = 128 if wide else 160
@@ -218,23 +223,31 @@ class MediaCard(Gtk.Box):
         )
         self.append(art)
 
+        # The text column is pinned to the artwork width. A wrapping Gtk.Label answers GTK's
+        # width-for-height query with its single-line width, which stretched cards with long
+        # titles (e.g. 255 px instead of 180 px). Gtk.Inscription sizes by lines/chars instead,
+        # so every card keeps the artwork width and reserves exactly two title lines.
         text_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
-        title = item.get("title") or item.get("artist") or "Onbekend"
-        t_lbl = Gtk.Label(label=title, xalign=0.5 if is_artist else 0.0)
+        text_box.set_size_request(width, -1)
+        title = _single_line(item.get("title") or item.get("artist") or "Onbekend")
+        t_lbl = Gtk.Inscription(text=title, xalign=0.5 if is_artist else 0.0, yalign=0.0)
         t_lbl.add_css_class("card-title")
-        t_lbl.set_ellipsize(Pango.EllipsizeMode.END)
-        t_lbl.set_lines(2)
-        t_lbl.set_wrap(True)
+        t_lbl.set_min_chars(1)
+        t_lbl.set_nat_chars(1)
+        t_lbl.set_min_lines(2)
+        t_lbl.set_nat_lines(2)
         t_lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
-        t_lbl.set_max_width_chars(24 if wide else 18)
+        t_lbl.set_text_overflow(Gtk.InscriptionOverflow.ELLIPSIZE_END)
+        t_lbl.set_tooltip_text(title)
         text_box.append(t_lbl)
 
-        subtitle = _extract_card_subtitle(item)
+        subtitle = _single_line(_extract_card_subtitle(item))
         if subtitle:
             s_lbl = Gtk.Label(label=subtitle, xalign=0.5 if is_artist else 0.0)
             s_lbl.add_css_class("card-subtitle")
             s_lbl.set_ellipsize(Pango.EllipsizeMode.END)
-            s_lbl.set_max_width_chars(24 if wide else 19)
+            s_lbl.set_single_line_mode(True)
+            s_lbl.set_max_width_chars(1)
             text_box.append(s_lbl)
 
         self.append(text_box)
@@ -248,11 +261,29 @@ class MediaCard(Gtk.Box):
         self.add_controller(click)
 
 
+def _single_line(text: Any) -> str:
+    """Collapse newlines/runs of whitespace: ellipsizing works per line, so a multi-line
+    podcast description used to turn a card into a giant block of text."""
+    return " ".join(str(text or "").split())
+
+
 def _extract_card_subtitle(item: dict[str, Any]) -> str:
     if item.get("description"):
         return str(item["description"])
-    if item.get("subscribers"):
-        return f"{item['subscribers']} abonnees"
+    rtype = item.get("resultType")
+    subs = str(item.get("subscribers") or "")
+    has_subs = any(ch.isdigit() for ch in subs)
+    if rtype == "artist":
+        return f"Artiest • {subs} abonnees" if has_subs else "Artiest"
+    if has_subs:
+        return f"{subs} abonnees"
+    if rtype == "playlist":
+        author = item.get("author")
+        if isinstance(author, list):
+            author = ", ".join(a.get("name", "") for a in author if isinstance(a, dict) and a.get("name"))
+        elif isinstance(author, dict):
+            author = author.get("name", "")
+        return f"Afspeellijst • {author}" if author else "Afspeellijst"
     artists = item.get("artists")
     if isinstance(artists, list) and artists:
         names = ", ".join(a.get("name", "") for a in artists if isinstance(a, dict) and a.get("name"))

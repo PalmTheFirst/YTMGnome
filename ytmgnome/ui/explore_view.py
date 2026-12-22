@@ -5,6 +5,7 @@ from __future__ import annotations
 import random
 import threading
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import gi
@@ -118,9 +119,14 @@ class ExploreView(Gtk.ScrolledWindow):
 
         def _worker() -> None:
             try:
-                explore = self._ytm.get_explore()
-                moods = self._ytm.get_mood_categories()
-                charts = self._ytm.get_charts(country=country)
+                # Three independent requests: run them in parallel instead of back-to-back
+                with ThreadPoolExecutor(max_workers=3, thread_name_prefix="explore") as pool:
+                    f_explore = pool.submit(self._ytm.get_explore)
+                    f_moods = pool.submit(self._ytm.get_mood_categories)
+                    f_charts = pool.submit(self._ytm.get_charts, country)
+                    explore = f_explore.result()
+                    moods = f_moods.result()
+                    charts = f_charts.result()
 
                 def _apply() -> bool:
                     if gen != self._load_gen:

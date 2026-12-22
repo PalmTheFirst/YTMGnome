@@ -275,6 +275,7 @@ class LoginWindow(Adw.Window):
                     title=prof.name,
                     subtitle=prof.handle or ("Brand Account" if prof.brand_account_id else "YouTube Profiel"),
                     activatable=True,
+                    use_markup=False,
                 )
                 r.add_prefix(Gtk.Image.new_from_icon_name("avatar-default-symbolic"))
                 r.add_suffix(Gtk.Image.new_from_icon_name("go-next-symbolic"))
@@ -334,6 +335,7 @@ class LoginWindow(Adw.Window):
             row = Adw.ActionRow(
                 title=src.display_name,
                 subtitle=f"Profiel: {src.profile_name}",
+                use_markup=False,
             )
             row.add_prefix(Gtk.Image.new_from_icon_name("web-browser-symbolic"))
             btn = Gtk.Button(label="Koppelen")
